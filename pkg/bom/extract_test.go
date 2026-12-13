@@ -1025,7 +1025,7 @@ func TestContainerValueImagesScansEachMappingOnce(t *testing.T) {
 	}
 	n := doc.Content[0]
 	x := &extraction{containers: map[*yaml.Node]*containerFields{}, scanned: map[*yaml.Node][]passedImage{}}
-	want := []passedImage{{image: "quay.io/team/worker:v1", field: "args", element: "0"}}
+	want := []passedImage{{image: "quay.io/team/worker:v1", field: "args", index: 0}}
 	if got := containerValueImages(n, x); !reflect.DeepEqual(got, want) {
 		t.Fatalf("first containerValueImages() = %v, want %v", got, want)
 	}
@@ -1852,15 +1852,15 @@ spec:
     version: "580.65.06"
 `
 	want := map[string]string{
-		"Deployment/ns/web:spec.template.spec.initContainers[init].image":        "example.com/init:1",
-		"Deployment/ns/web:spec.template.spec.containers[app].image":             "example.com/app:1",
-		"Deployment/ns/web:spec.template.spec.containers[app].env[HELPER_IMAGE]": "example.com/helper:1",
-		"Deployment/ns/web:spec.template.spec.containers[1].image":               "example.com/noname:1",
-		"Custom/c:spec.image": "example.com/struct:2",
-		"NicClusterPolicy/nic:spec.rdmaSharedDevicePlugin.image": "ghcr.io/mellanox/k8s-rdma-shared-dev-plugin:v1.5.1",
-		"ConfigMap/cm:data.values.yaml|document:image":           "example.com/embedded:3",
-		"Job/j:spec.template.spec.containers[c].image":           "example.com/job:1",
-		"Job/j#2:spec.template.spec.containers[c].image":         "example.com/job:2",
+		"apps/v1 Deployment ns/web:spec.template.spec.initContainers[init].image":        "example.com/init:1",
+		"apps/v1 Deployment ns/web:spec.template.spec.containers[app].image":             "example.com/app:1",
+		"apps/v1 Deployment ns/web:spec.template.spec.containers[app].env[HELPER_IMAGE]": "example.com/helper:1",
+		"apps/v1 Deployment ns/web:spec.template.spec.containers[1].image":               "example.com/noname:1",
+		"Custom c:spec.image": "example.com/struct:2",
+		"NicClusterPolicy nic:spec.rdmaSharedDevicePlugin.image": "ghcr.io/mellanox/k8s-rdma-shared-dev-plugin:v1.5.1",
+		`ConfigMap cm:data["values.yaml"]|document:image`:        "example.com/embedded:3",
+		"Job j:spec.template.spec.containers[c].image":           "example.com/job:1",
+		"Job j#2:spec.template.spec.containers[c].image":         "example.com/job:2",
 		"document:image": "example.com/bare-doc:1",
 	}
 	got, err := ExtractImageSitesFromYAML([]byte(doc))
@@ -1930,7 +1930,7 @@ func TestExtractImageSitesFromYAML_NoImageReplacesAnother(t *testing.T) {
 `,
 			want: map[string]string{
 				"document:items[worker].image":   "example.com/a:1",
-				"document:items[worker#2].image": "example.com/b:1",
+				"document:items[worker]#2.image": "example.com/b:1",
 			},
 		},
 		{
@@ -1942,7 +1942,7 @@ func TestExtractImageSitesFromYAML_NoImageReplacesAnother(t *testing.T) {
 `,
 			want: map[string]string{
 				"document:items[0].image":   "example.com/a:1",
-				"document:items[0#2].image": "example.com/b:1",
+				`document:items["0"].image`: "example.com/b:1",
 			},
 		},
 		{
@@ -1968,8 +1968,8 @@ func TestExtractImageSitesFromYAML_NoImageReplacesAnother(t *testing.T) {
       image: example.com/b:2
 `,
 			want: map[string]string{
-				"document:spec.a.b.image":   "example.com/a:1",
-				"document:spec.a.b.image#2": "example.com/b:2",
+				`document:spec["a.b"].image`: "example.com/a:1",
+				"document:spec.a.b.image":    "example.com/b:2",
 			},
 		},
 		{
@@ -1990,9 +1990,9 @@ metadata:
 image: example.com/c:1
 `,
 			want: map[string]string{
-				"Job/j:image":     "example.com/a:1",
-				"Job/j#2:image":   "example.com/b:1",
-				"Job/j#2#2:image": "example.com/c:1",
+				"Job j:image":     "example.com/a:1",
+				"Job j#2:image":   "example.com/b:1",
+				"Job j#2#2:image": "example.com/c:1",
 			},
 		},
 		{
@@ -2035,6 +2035,25 @@ containers:
 			},
 		},
 		{
+			name: "objects that differ only by apiVersion",
+			doc: `apiVersion: a.example.com/v1
+kind: Certificate
+metadata:
+  name: tls
+image: example.com/a:1
+---
+apiVersion: b.example.com/v1
+kind: Certificate
+metadata:
+  name: tls
+image: example.com/b:1
+`,
+			want: map[string]string{
+				"a.example.com/v1 Certificate tls:image": "example.com/a:1",
+				"b.example.com/v1 Certificate tls:image": "example.com/b:1",
+			},
+		},
+		{
 			name: "explicit nulls in names",
 			doc: `kind: Deployment
 metadata:
@@ -2045,7 +2064,7 @@ spec:
     - name: ~
       image: example.com/app:1
 `,
-			want: map[string]string{"Deployment/web:spec.containers[0].image": "example.com/app:1"},
+			want: map[string]string{"Deployment web:spec.containers[0].image": "example.com/app:1"},
 		},
 		{
 			name: "same image at two sites",

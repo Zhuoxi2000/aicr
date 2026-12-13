@@ -291,7 +291,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			file:       renderedFixture(`{image: "example.com/op/logger:1.0.0", pins: [{tag: logger.a.tag}]}`),
 			images:     []string{"logger1", "logger2"},
 			wantRender: 1,
-			wantMsgs: []string{`image "example.com/op/logger:1.0.0" at Deployment:spec.template.spec.containers[logger2].image ` +
+			wantMsgs: []string{`image "example.com/op/logger:1.0.0" at apps/v1 Deployment:spec.template.spec.containers[logger2].image ` +
 				`still renders "example.com/op/logger:1.0.0" after writing a probe digest through each of its pins. Add a pin ` +
 				`for the value that renders it there`},
 		},
@@ -302,7 +302,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantRender: 1,
 			wantMsgs: []string{`image "example.com/op/logger:1.0.0" with pin tag logger.c.tag: writing probe digest ` +
 				loggerProbe1 + " does not render the image at that digest",
-				`image "example.com/op/logger:1.0.0" at Deployment:spec.template.spec.containers[logger2].image still renders`},
+				`image "example.com/op/logger:1.0.0" at apps/v1 Deployment:spec.template.spec.containers[logger2].image still renders`},
 			wantOnce: "does not render the image at that digest",
 		},
 		// A reference pin writes its own repository, and within one repository a
@@ -323,10 +323,10 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantRender: 1,
 			wantMsgs: []string{
 				`image "example.com/op/app:1.0.0" with pin reference app2.image: writing probe digest ` + appProbe +
-					` renders example.com/op/app@` + appProbe + ` at Deployment:spec.template.spec.containers[app2].image, ` +
+					` renders example.com/op/app@` + appProbe + ` at apps/v1 Deployment:spec.template.spec.containers[app2].image, ` +
 					`which held image "example.com/op/app2:1.0.0" in the default render. The path sets that image`,
 				`image "example.com/op/app2:1.0.0" with pin reference app.image: writing probe digest ` + app2Probe +
-					` renders example.com/op/app2@` + app2Probe + ` at Deployment:spec.template.spec.containers[app].image, ` +
+					` renders example.com/op/app2@` + app2Probe + ` at apps/v1 Deployment:spec.template.spec.containers[app].image, ` +
 					`which held image "example.com/op/app:1.0.0" in the default render`,
 			},
 		},
@@ -338,9 +338,9 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     []string{"app", "app2", "app3"},
 			wantRender: 1,
 			wantMsgs: []string{
-				`at Deployment:spec.template.spec.containers[app2].image, which held image "example.com/op/app2:1.0.0"`,
-				`at Deployment:spec.template.spec.containers[app3].image, which held image "example.com/op/app3:1.0.0"`,
-				`at Deployment:spec.template.spec.containers[app].image, which held image "example.com/op/app:1.0.0"`,
+				`at apps/v1 Deployment:spec.template.spec.containers[app2].image, which held image "example.com/op/app2:1.0.0"`,
+				`at apps/v1 Deployment:spec.template.spec.containers[app3].image, which held image "example.com/op/app3:1.0.0"`,
+				`at apps/v1 Deployment:spec.template.spec.containers[app].image, which held image "example.com/op/app:1.0.0"`,
 			},
 		},
 		{
@@ -350,8 +350,8 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     []string{"twin1", "twin2"},
 			wantRender: 1,
 			wantMsgs: []string{
-				`at Deployment:spec.template.spec.containers[twin1].image, which held image "example.com/op/twin:1"`,
-				`at Deployment:spec.template.spec.containers[twin2].image, which held image "example.com/op/twin:2"`,
+				`at apps/v1 Deployment:spec.template.spec.containers[twin1].image, which held image "example.com/op/twin:1"`,
+				`at apps/v1 Deployment:spec.template.spec.containers[twin2].image, which held image "example.com/op/twin:2"`,
 			},
 		},
 		{
@@ -368,8 +368,8 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     []string{"twin1", "twin2"},
 			wantRender: 1,
 			wantMsgs: []string{
-				`at Deployment:spec.template.spec.containers[twin1].image, which held image "example.com/op/twin:1"`,
-				`at Deployment:spec.template.spec.containers[twin2].image, which held image "example.com/op/twin:2"`,
+				`at apps/v1 Deployment:spec.template.spec.containers[twin1].image, which held image "example.com/op/twin:1"`,
+				`at apps/v1 Deployment:spec.template.spec.containers[twin2].image, which held image "example.com/op/twin:2"`,
 			},
 		},
 		{
@@ -388,7 +388,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     []string{"app", "app2", "app2side"},
 			wantRender: 1,
 			wantMsgs: []string{`image "example.com/op/app:1.0.0" with pin reference app2.image: writing probe digest ` +
-				appProbe1 + ` renders example.com/op/app@` + appProbe1 + ` at Deployment:spec.template.spec.containers[app2].image, ` +
+				appProbe1 + ` renders example.com/op/app@` + appProbe1 + ` at apps/v1 Deployment:spec.template.spec.containers[app2].image, ` +
 				`which held image "example.com/op/app2:1.0.0" in the default render`},
 		},
 		{
@@ -397,7 +397,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 				`{image: "example.com/op/app2:1.0.0", blockedBy: "https://example.com/1"}`),
 			images:     []string{"app", "app2", "app2side"},
 			wantRender: 1,
-			wantMsgs: []string{`at Deployment:spec.template.spec.containers[app2].image, which held image ` +
+			wantMsgs: []string{`at apps/v1 Deployment:spec.template.spec.containers[app2].image, which held image ` +
 				`"example.com/op/app2:1.0.0" in the default render`},
 		},
 		{
@@ -406,7 +406,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     []string{"app", "optional"},
 			wantRender: 1,
 			wantMsgs: []string{`image "example.com/op/app:1.0.0" with pin reference optional.image: writing probe digest ` +
-				appProbe1 + ` renders example.com/op/app@` + appProbe1 + ` at Deployment:spec.template.spec.containers[optional].image, ` +
+				appProbe1 + ` renders example.com/op/app@` + appProbe1 + ` at apps/v1 Deployment:spec.template.spec.containers[optional].image, ` +
 				`which shows no image in the default render`},
 		},
 		{
@@ -415,14 +415,14 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     []string{"app", "toggled"},
 			wantRender: 1,
 			wantMsgs: []string{`writing the probe digests renders image "example.com/op/toggled:1.0.0" at ` +
-				`Deployment:spec.template.spec.containers[toggled].image, which shows no image in the default render`},
+				`apps/v1 Deployment:spec.template.spec.containers[toggled].image, which shows no image in the default render`},
 		},
 		{
 			name:       "probe values that remove an image no pin writes",
 			file:       renderedFixture(appItem, `{image: "example.com/op/vanish:1.0.0", blockedBy: "https://example.com/1"}`),
 			images:     []string{"app", "vanish"},
 			wantRender: 1,
-			wantMsgs: []string{`image "example.com/op/vanish:1.0.0" at Deployment:spec.template.spec.containers[vanish].image, ` +
+			wantMsgs: []string{`image "example.com/op/vanish:1.0.0" at apps/v1 Deployment:spec.template.spec.containers[vanish].image, ` +
 				`which no pin writes, renders no image after writing the probe digests`},
 		},
 		{
@@ -472,7 +472,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantMsgs: []string{
 				`image "example.com/op/sidecar:1.0.0" with pin tag sidecar.version: writing probe digest ` +
 					sidecarProbe + " does not render the image at that digest",
-				`image "example.com/op/sidecar:1.0.0" at Deployment:spec.template.spec.containers[sidecar].image ` +
+				`image "example.com/op/sidecar:1.0.0" at apps/v1 Deployment:spec.template.spec.containers[sidecar].image ` +
 					`still renders "example.com/op/sidecar:1.0.0" after writing a probe digest through each of its pins`,
 			},
 		},
@@ -484,7 +484,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantRender: 1,
 			wantMsgs: []string{`image "example.com/op/sidecar:1.0.0" with pin reference sidecar.tag: writing probe ` +
 				`digest ` + sidecarProbe + " does not render the image at that digest",
-				`image "example.com/op/sidecar:1.0.0" at Deployment:spec.template.spec.containers[sidecar].image renders ` +
+				`image "example.com/op/sidecar:1.0.0" at apps/v1 Deployment:spec.template.spec.containers[sidecar].image renders ` +
 					`"example.com/op/sidecar:example.com/op/sidecar@` + sidecarProbe + `" after writing a probe digest ` +
 					`through each of its pins, not one of their digests. Check the path and form of each pin`},
 		},
@@ -495,7 +495,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantRender: 1,
 			wantMsgs: []string{`image "busybox:1.36" with pin reference hub.tag: writing probe digest ` +
 				probeDigest("busybox:1.36", 0) + " renders busybox:busybox@" + probeDigest("busybox:1.36", 0) +
-				" at Deployment:spec.template.spec.containers[hub].image, a reference the form does not give"},
+				" at apps/v1 Deployment:spec.template.spec.containers[hub].image, a reference the form does not give"},
 		},
 		{
 			name:       "clearTag path the chart does not read",
@@ -510,7 +510,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			file:       renderedFixture(sidecarItem),
 			images:     []string{"sidecar", "fixed"},
 			wantRender: 1,
-			wantMsgs: []string{`image "example.com/op/sidecar:1.0.0" at Deployment:spec.template.spec.containers[fixed].image ` +
+			wantMsgs: []string{`image "example.com/op/sidecar:1.0.0" at apps/v1 Deployment:spec.template.spec.containers[fixed].image ` +
 				`still renders "example.com/op/sidecar:1.0.0" after writing a probe digest through each of its pins`},
 		},
 		{
@@ -518,7 +518,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			file:       renderedFixture(agentItem, `{image: "example.com/op/helper:1.0.0", blockedBy: "https://example.com/1"}`),
 			images:     []string{"agent", "helper"},
 			wantRender: 1,
-			wantMsgs: []string{`image "example.com/op/helper:1.0.0" at Deployment:spec.template.spec.containers[helper].image, ` +
+			wantMsgs: []string{`image "example.com/op/helper:1.0.0" at apps/v1 Deployment:spec.template.spec.containers[helper].image, ` +
 				`which no pin writes, renders "example.com/op/helper:" after writing the probe digests. One of these ` +
 				`pins also sets it: image "example.com/op/agent:1.0.0" with pin digest agent.digest and clearTag agent.tag`},
 		},
@@ -530,7 +530,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantRender: 1,
 			wantMsgs: []string{`image "example.com/op/x:1.0.0" with pin tag global.tag: writing probe digest ` +
 				probeDigest("example.com/op/x:1.0.0", 0) + " renders example.com/op/y:1.0.0@" +
-				probeDigest("example.com/op/x:1.0.0", 0) + ` at Deployment:spec.template.spec.containers[y].image, ` +
+				probeDigest("example.com/op/x:1.0.0", 0) + ` at apps/v1 Deployment:spec.template.spec.containers[y].image, ` +
 				`which held image "example.com/op/y:1.0.0" in the default render`},
 		},
 		{
@@ -546,7 +546,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantRender: 1,
 			wantMsgs: []string{`image "example.com/op/vtag:v1.0.0" with pin tag vtag.tag: writing probe digest ` +
 				probeDigest("example.com/op/vtag:v1.0.0", 0) + " renders example.com/op/vtag:vv1.0.0@" +
-				probeDigest("example.com/op/vtag:v1.0.0", 0) + " at Deployment:spec.template.spec.containers[vtag].image, " +
+				probeDigest("example.com/op/vtag:v1.0.0", 0) + " at apps/v1 Deployment:spec.template.spec.containers[vtag].image, " +
 				"a reference the form does not give"},
 		},
 		{

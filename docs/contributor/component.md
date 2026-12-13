@@ -811,24 +811,25 @@ charts:
   value that carries a probe digest must have held that pin's image in the
   first render and show it with the tag the pin's form gives, each value
   that held a pinned image must carry the digest of one of that image's
-  pins, and every other value must render as before. The pins are written
-  together, as a bundle writes them, so a path that sets a value of another
-  image fails, even when that image still renders elsewhere, unless a pin
-  of that image writes the same value. The `reference` form and the
-  `digest` form with `clearTag` give no tag, the `tag` form keeps the
-  image's tag, and the `digest` form alone may do either. A `blockedBy`
-  item is not probed, so a list of only `blockedBy` items makes no probe
-  render. The failure names the component, chart version and image, the
-  value it was found at, and the path of a pin that fails.
-  `make bom-pinning-check` runs the BOM with `-skip-helm`, so it does not
-  run this check, and neither does `make test`. The check covers the
-  images the BOM lists. A reference with no tag, no digest and no registry
-  host, such as `busybox`, is not in the BOM, so the list cannot name it
-  yet. An item for it needs a tag, such as `busybox:latest`, and fails as
-  listed but not rendered. Nor does the check cover a driver descriptor,
-  such as a ClusterPolicy `spec.driver`. Its operator completes the tag
-  with the node OS, so no values path pins one image, and the list does not
-  name it.
+  pins, and every other value must render as before. So a path that sets a
+  value of another image fails, even when that image still renders
+  elsewhere. The pins are written together, as a bundle writes them, so the
+  check shows what writing every pin does to each value, not what one pin
+  does without the others, such as set a value another image reads only
+  when its own pin is absent. The `reference` form and the `digest` form
+  with `clearTag` give no tag, the `tag` form keeps the image's tag, and
+  the `digest` form alone may do either. A `blockedBy` item is not probed,
+  so a list of only `blockedBy` items makes no probe render. The failure
+  names the component, chart version and image, the value it was found
+  at, and the path of a pin that fails. `make bom-pinning-check` runs the
+  BOM with `-skip-helm`, so it does not run this check, and neither does
+  `make test`. The check covers the images the BOM lists. A reference with
+  no tag, no digest and no registry host, such as `busybox`, is not in the
+  BOM, so the list cannot name it yet. An item for it needs a tag, such as
+  `busybox:latest`, and fails as listed but not rendered. Nor does the
+  check cover a driver descriptor, such as a ClusterPolicy `spec.driver`.
+  Its operator completes the tag with the node OS, so no values path pins
+  one image, and the list does not name it.
 
   Nothing writes these pins yet. Pinning chart-default images when a
   bundle is built follows in

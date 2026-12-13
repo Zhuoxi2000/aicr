@@ -206,10 +206,12 @@ func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
 
 // ExtractImageSitesFromYAML returns the images ExtractImageSetFromYAML lists
 // apart from driver descriptors, keyed by the site each is found at. A site
-// names the object by kind, namespace and name, then the path of keys to the
-// value, with a list element named by its name field when it has one. One
-// template rendered with different values gives the same sites, so two
-// renders can be compared value by value.
+// names the object by apiVersion, kind, namespace and name, then the path of
+// keys to the value, with a list element named by its name field when it has
+// one and by its index otherwise. A key or name with any character other than
+// a letter, digit, "_" or "-", and a name of digits only, is written quoted in
+// brackets, so no two paths share a site. One template rendered with different
+// values gives the same sites, so two renders can be compared value by value.
 func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
 	_, sites, err := extractImages(data, true)
 	return sites, err
@@ -249,22 +251,21 @@ func extractImages(data []byte, withSites bool) (ImageSet, map[string]string, er
 	return set, x.sites, nil
 }
 
-// documentSite returns the site of document doc, which is its kind, namespace
-// and name, or "document" when it has none. A count is appended when an
-// earlier document in taken has that site, and the result is added to taken.
+// documentSite returns the site of document doc, which is its apiVersion and
+// kind followed by its namespace and name, or "document" when it has none. A
+// count is appended when an earlier document in taken has that site, and the
+// result is added to taken.
 func documentSite(doc *yaml.Node, taken map[string]bool) string {
-	var parts []string
+	var root, metadata *yaml.Node
 	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
-		root := doc.Content[0]
-		metadata := mappingValue(root, "metadata")
-		for _, p := range []string{mappingScalar(root, "kind"), mappingScalar(metadata, "namespace"),
-			mappingScalar(metadata, "name")} {
-			if p != "" {
-				parts = append(parts, p)
-			}
-		}
+		root = doc.Content[0]
+		metadata = mappingValue(root, "metadata")
 	}
-	base := strings.Join(parts, "/")
+	join := func(sep string, parts ...string) string {
+		return strings.Join(slices.DeleteFunc(parts, func(p string) bool { return p == "" }), sep)
+	}
+	base := join(" ", join(" ", mappingScalar(root, "apiVersion"), mappingScalar(root, "kind")),
+		join("/", mappingScalar(metadata, "namespace"), mappingScalar(metadata, "name")))
 	if base == "" {
 		base = "document"
 	}
@@ -510,7 +511,7 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 				return err
 			}
 			if isLikelyImage(mapped) {
-				x.add(mapped, imgMappingKeys[i].Value)
+				x.add(mapped, pathKey(imgMappingKeys[i].Value))
 			}
 		}
 		if imgScalar != "" {
@@ -542,7 +543,10 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 		// Second pass: recurse into every value to catch image references
 		// nested deeper in the document.
 		for i := 0; i+1 < len(n.Content); i += 2 {
-			pop := x.push(n.Content[i].Value)
+			pop := func() {}
+			if x.sites != nil {
+				pop = x.push(pathKey(n.Content[i].Value))
+			}
 			err := walkForImages(n.Content[i+1], n.Content[i].Value, x)
 			pop()
 			if err != nil {
@@ -607,7 +611,7 @@ func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 		if x.sites != nil {
 			key := unusedKey(sequenceElement(c, i), func(k string) bool { return keys[k] })
 			keys[key] = true
-			pop = x.push("[" + key + "]")
+			pop = x.push(key)
 		}
 		err := walkForImages(c, parentKey, x)
 		pop()
@@ -618,13 +622,40 @@ func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 	return nil
 }
 
-// sequenceElement returns the key of element c at index i of a list, which is
-// its name field when it has one, and otherwise its index.
+// sequenceElement returns the path key of element c at index i of a list,
+// which is its name field when it has one, and otherwise its index.
 func sequenceElement(c *yaml.Node, i int) string {
-	if name := mappingScalar(dealias(c), "name"); name != "" {
-		return name
+	return elementKey(mappingScalar(dealias(c), "name"), i)
+}
+
+// elementKey returns the path key of a list element named name at index i:
+// [name], or ["name"] when the name is not plain or is digits only, or [i]
+// when name is empty.
+func elementKey(name string, i int) string {
+	switch {
+	case name == "":
+		return "[" + strconv.Itoa(i) + "]"
+	case plainKey(name) && strings.ContainsFunc(name, func(r rune) bool { return r < '0' || r > '9' }):
+		return "[" + name + "]"
 	}
-	return strconv.Itoa(i)
+	return "[" + strconv.Quote(name) + "]"
+}
+
+// pathKey returns map key k as a path key, k itself when it is plain, and
+// otherwise k quoted in brackets.
+func pathKey(k string) string {
+	if plainKey(k) {
+		return k
+	}
+	return "[" + strconv.Quote(k) + "]"
+}
+
+// plainKey reports whether k is non-empty and holds only letters, digits, "_"
+// and "-".
+func plainKey(k string) bool {
+	return k != "" && !strings.ContainsFunc(k, func(r rune) bool {
+		return r != '_' && r != '-' && (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z')
+	})
 }
 
 // newDriverImage builds the DriverImage for the CRD-style mapping n found at
@@ -949,15 +980,16 @@ func hasRegistryFirstSegment(v string) bool {
 	return isRegistryHost(first)
 }
 
-// passedImage is an image a container passes to its process, with the field
-// and element it is found in.
+// passedImage is an image a container passes to its process, with the field it
+// is found in and the name or index of its element there.
 type passedImage struct {
-	image, field, element string
+	image, field, name string
+	index              int
 }
 
 // leaf returns the site leaf of p, such as args[2] or env[HELPER_IMAGE].
 func (p passedImage) leaf() string {
-	return p.field + "[" + p.element + "]"
+	return p.field + elementKey(p.name, p.index)
 }
 
 // containerValueImages returns the image references that mapping n passes
@@ -1012,17 +1044,13 @@ func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
 				v = flagValue
 			}
 			if isPassedImage(v) {
-				out = append(out, passedImage{image: v, field: field.name, element: strconv.Itoa(i)})
+				out = append(out, passedImage{image: v, field: field.name, index: i})
 			}
 		}
 	}
 	for i, e := range env {
 		if isPassedImage(e.Value) && !envShadowed(env, i) {
-			element := e.Name
-			if element == "" {
-				element = strconv.Itoa(i)
-			}
-			out = append(out, passedImage{image: e.Value, field: keyEnv, element: element})
+			out = append(out, passedImage{image: e.Value, field: keyEnv, name: e.Name, index: i})
 		}
 	}
 	x.scanned[n] = out

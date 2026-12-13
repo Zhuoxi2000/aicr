@@ -46,10 +46,11 @@ import (
 // carries a probe digest must have held that pin's image in defaultRender and
 // show it with the tag the pin's form gives. Each site that held a pinned
 // image must carry the digest of one of that image's pins, and every other
-// site must render as in defaultRender. The pins are written together, as a
-// bundle writes them, so a path that sets a value of another image fails, even
-// when that image still renders elsewhere, unless a pin of that image writes
-// the same value.
+// site must render as in defaultRender. So a path that sets a value of another
+// image fails, even when that image still renders elsewhere. The pins are
+// written together, as a bundle writes them, so the check shows what writing
+// every pin does to each value, not what one pin does without the others, such
+// as set a value another image reads only when its own pin is absent.
 //
 // It covers the images the BOM lists. A reference with no tag, no digest and
 // no registry host, such as busybox, is not in the BOM, so a list cannot name
