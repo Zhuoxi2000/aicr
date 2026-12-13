@@ -18,6 +18,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strconv"
@@ -40,24 +41,15 @@ import (
 // show.
 //
 // The chart is then rendered once more through r, with each pin's own probe
-// digest written to its paths in its form. In that render each pin's image
-// must appear at the pin's probe digest with the tag its form gives, and be
-// the only repository with that digest. A pinned image must no longer render
-// by tag, and every image no pin writes must render as in defaultRender.
-//
-// A reference pin writes its own repository, and within one repository a tag
-// pin or a digest pin with clearTag also decides which image renders, so that
-// render cannot tell two items whose paths are swapped from two correct ones.
-// When it shows no problem and two or more items have a reference pin or
-// share a repository with another item, the chart is rendered once for each
-// of those items, with the same digests written through that item's pins
-// only. Every other image must then render as in defaultRender, so a path
-// that sets another image fails.
-//
-// The check compares the images each render shows, not the value each one
-// comes from, so it cannot show that a path sets no workload of another
-// image. The rendered bullet of "Declared Images" in
-// docs/contributor/component.md says when such a path passes.
+// digest written to its paths in its form, and the two renders are compared
+// site by site, as bom.ExtractImageSitesFromYAML keys them. Each site that
+// carries a probe digest must have held that pin's image in defaultRender and
+// show it with the tag the pin's form gives. Each site that held a pinned
+// image must carry the digest of one of that image's pins, and every other
+// site must render as in defaultRender. The pins are written together, as a
+// bundle writes them, so a path that sets a value of another image fails, even
+// when that image still renders elsewhere, unless a pin of that image writes
+// the same value.
 //
 // It covers the images the BOM lists. A reference with no tag, no digest and
 // no registry host, such as busybox, is not in the BOM, so a list cannot name
@@ -87,11 +79,12 @@ func verifyRenderedPins(ctx context.Context, repoRoot string, c component, r hel
 	scope := fmt.Sprintf("component %q chart %s %s@%s", c.Name, c.Helm.DefaultRepository,
 		path.Base(c.effectiveChart()), c.Helm.DefaultVersion)
 
-	defaults, err := renderedRefs(defaultRender)
+	defaultSites, err := bom.ExtractImageSitesFromYAML(defaultRender)
 	if err != nil {
 		return errors.WrapWithContext(errors.ErrCodeInvalidRequest, scope+": read images of the default render", err,
 			map[string]any{componentContextKey: c.Name})
 	}
+	defaults := siteRefs(defaultSites)
 	var problems []string
 	rendered := normalizedSet(defaults)
 	listed := sets.New[string]()
@@ -123,18 +116,11 @@ func verifyRenderedPins(ctx context.Context, repoRoot string, c component, r hel
 		}
 	}
 	if len(probed) > 0 {
-		probe, probeErr := probeProblems(ctx, repoRoot, c, r, probed, false, defaults)
+		probe, probeErr := probeProblems(ctx, repoRoot, c, r, probed, defaultSites)
 		if probeErr != nil {
 			return probeErr
 		}
 		problems = append(problems, probe...)
-		if len(probe) == 0 {
-			alone, aloneErr := probeAloneProblems(ctx, repoRoot, c, r, probed, defaults)
-			if aloneErr != nil {
-				return aloneErr
-			}
-			problems = append(problems, alone...)
-		}
 	}
 	if len(problems) == 0 {
 		return nil
@@ -154,62 +140,27 @@ type probePin struct {
 	digest string
 }
 
-// probeAloneProblems renders c once for each item of probed that has a
-// reference pin or shares its repository with another item of probed, when two
-// or more qualify, writing that item's pins only, and returns the problems of
-// those renders. Each problem names the item rendered alone, so none repeats.
-// It returns the error of a render that times out or is canceled, and makes no
-// further render.
-func probeAloneProblems(ctx context.Context, repoRoot string, c component, r helm.Renderer,
-	probed []bom.RenderedImage, defaults []renderedRef) ([]string, error) {
-
-	repositories := map[string]int{}
-	for _, item := range probed {
-		repositories[parseRenderedRef(item.Image).name]++
-	}
-	var qualifying []bom.RenderedImage
-	for _, item := range probed {
-		if repositories[parseRenderedRef(item.Image).name] > 1 ||
-			slices.ContainsFunc(item.Pins, func(p *bom.ImagePin) bool { return p.Reference != nil }) {
-
-			qualifying = append(qualifying, item)
-		}
-	}
-	if len(qualifying) < 2 {
-		return nil, nil
-	}
-	var problems []string
-	for _, item := range qualifying {
-		alone, err := probeProblems(ctx, repoRoot, c, r, []bom.RenderedImage{item}, true, defaults)
-		if err != nil {
-			return nil, err
-		}
-		problems = append(problems, alone...)
-	}
-	return problems, nil
-}
-
-// probeProblems renders c with each pin of items writing its own probe
-// digest, and returns a problem for each pin whose image is not at that
-// digest with the tag its form gives or whose digest lands on another
-// repository, for each item whose image still renders by tag, and for each
-// other image that differs from defaults. alone reports that items is one
-// item rendered without the pins of the others, which the messages name. A
-// render that fails is a problem, except one that times out or is canceled,
-// whose error it returns.
+// probeProblems renders c with each pin of probed writing its own probe
+// digest, and compares that render with defaultSites site by site. It returns
+// a problem for each site that carries a probe digest but held another image,
+// or none, in the default render, or shows it with a reference the pin's form
+// does not give, for each pin whose digest lands on no site, for each site
+// that held a pinned image and carries none of its pins' digests, and for each
+// other site that changed. A render that fails is a problem, except one that
+// times out or is canceled, whose error it returns.
 func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Renderer,
-	items []bom.RenderedImage, alone bool, defaults []renderedRef) ([]string, error) {
+	probed []bom.RenderedImage, defaultSites map[string]string) ([]string, error) {
 
-	values, pins := probeValues(items)
+	values, pins := probeValues(probed)
 	all := make([]string, 0, len(pins))
-	for _, p := range pins {
+	byDigest := map[string]int{}
+	pinned := sets.New[string]()
+	for i, p := range pins {
 		all = append(all, describePin(p))
+		byDigest[p.digest] = i
+		pinned.Insert(p.want.normalized)
 	}
 	allPins := strings.Join(all, "; ")
-	writing := "writing the probe digests"
-	if alone {
-		writing = fmt.Sprintf("writing only the pins of image %q", items[0].Image)
-	}
 
 	in, warnings := helmChartInput(repoRoot, c, values)
 	out, err := r.Render(ctx, in)
@@ -223,83 +174,74 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 		warnings = append(warnings, err.Error())
 	}
 	if len(warnings) > 0 {
-		return []string{fmt.Sprintf("the chart does not render after %s: %s. Check the path and form of each "+
-			"pin: %s", writing, strings.Join(warnings, "; "), allPins)}, nil
+		return []string{fmt.Sprintf("the chart does not render with a probe digest written to each pin path: %s. "+
+			"Check the path and form of each pin: %s", strings.Join(warnings, "; "), allPins)}, nil
 	}
-	refs, err := renderedRefs(out)
+	sites, err := bom.ExtractImageSitesFromYAML(out)
 	if err != nil {
-		return []string{fmt.Sprintf("read images of the render after %s: %v. Check the path and form of each "+
-			"pin: %s", writing, err, allPins)}, nil
+		return []string{fmt.Sprintf("read images of the render with probe digests: %v. Check the path and form of "+
+			"each pin: %s", err, allPins)}, nil
 	}
 
 	var problems []string
-	pinned := sets.New[string]()
-	probes := sets.New[string]()
-	for i, p := range pins {
-		pinned.Insert(p.want.normalized)
-		probes.Insert(p.digest)
-		var matched, wrongTag, others []string
-		for _, ref := range refs {
+	landed := make([]bool, len(pins))
+	keys := sets.List(sets.KeySet(defaultSites).Union(sets.KeySet(sites)))
+	for _, site := range keys {
+		before, inDefault := defaultSites[site]
+		after, inProbe := sites[site]
+		was, now := parseRenderedRef(before), parseRenderedRef(after)
+		if i, ok := byDigest[now.digest]; inProbe && ok {
+			p := pins[i]
+			landed[i] = true
 			switch {
-			case ref.digest != p.digest:
-			case ref.name != p.want.name:
-				others = append(others, ref.name)
-			case tagFits(p.pin, p.want.tag, ref.tag):
-				matched = append(matched, ref.raw)
-			default:
-				wrongTag = append(wrongTag, ref.raw)
+			case !inDefault:
+				problems = append(problems, fmt.Sprintf("%s: writing probe digest %s renders %s at %s, which shows "+
+					"no image in the default render. Point the pin at the value that renders this image", all[i],
+					p.digest, after, site))
+			case was.normalized != p.want.normalized:
+				problems = append(problems, fmt.Sprintf("%s: writing probe digest %s renders %s at %s, which held "+
+					"image %q in the default render. The path sets that image, so point the pin at a value only "+
+					"its own image reads", all[i], p.digest, after, site, before))
+			case now.name != p.want.name || !tagFits(p.pin, p.want.tag, now.tag):
+				problems = append(problems, fmt.Sprintf("%s: writing probe digest %s renders %s at %s, a reference "+
+					"the form does not give. Check the pin's form, and that a clearTag path is the value the chart "+
+					"reads for the tag", all[i], p.digest, after, site))
 			}
+			continue
 		}
 		switch {
-		case len(wrongTag) > 0:
-			problems = append(problems, fmt.Sprintf("%s: writing probe digest %s renders %s, a tag the form does "+
-				"not give. Check the pin's form, and that a clearTag path is the value the chart reads for the tag",
-				all[i], p.digest, strings.Join(wrongTag, ", ")))
-		case len(matched) == 0:
-			problems = append(problems, fmt.Sprintf("%s: writing probe digest %s does not render the image at "+
-				"that digest. Point the pin at a value the chart reads for this image, in the form that value "+
-				"takes", all[i], p.digest))
-		}
-		if len(others) > 0 {
-			slices.Sort(others)
-			problems = append(problems, fmt.Sprintf("%s: probe digest %s also lands on %s. Pin with a value only "+
-				"this image reads", all[i], p.digest, strings.Join(slices.Compact(others), ", ")))
-		}
-	}
-	probedRefs := normalizedSet(refs)
-	for _, item := range items {
-		if !probedRefs.Has(parseRenderedRef(item.Image).normalized) {
-			continue
-		}
-		if alone {
-			problems = append(problems, fmt.Sprintf("image %q still renders by tag after %s. A path of one of "+
-				"these pins sets another image, or a value that renders it has no pin: %s", item.Image, writing,
+		case inDefault && pinned.Has(was.normalized) && after == before:
+			problems = append(problems, fmt.Sprintf("image %q at %s still renders %q after writing a probe digest "+
+				"through each of its pins. Add a pin for the value that renders it there", before, site, after))
+		case inDefault && pinned.Has(was.normalized):
+			problems = append(problems, fmt.Sprintf("image %q at %s renders %s after writing a probe digest through "+
+				"each of its pins, not one of their digests. Check the path and form of each pin: %s", before, site,
+				shown(after, inProbe), allPins))
+		case inDefault && after != before:
+			problems = append(problems, fmt.Sprintf("image %q at %s, which no pin writes, renders %s after writing "+
+				"the probe digests. One of these pins also sets it: %s", before, site, shown(after, inProbe),
 				allPins))
-		} else {
-			problems = append(problems, fmt.Sprintf("image %q still renders by tag after writing a probe digest "+
-				"through each of its pins. Add a pin for every value that renders it", item.Image))
+		case !inDefault:
+			problems = append(problems, fmt.Sprintf("writing the probe digests renders image %q at %s, which shows "+
+				"no image in the default render. Check the path and form of each pin: %s", after, site, allPins))
 		}
 	}
-	for _, ref := range defaults {
-		if pinned.Has(ref.normalized) || probedRefs.Has(ref.normalized) {
-			continue
-		}
-		if alone {
-			problems = append(problems, fmt.Sprintf("%s changes image %q, so a path of one of these pins sets "+
-				"that image: %s. Point each pin at a value only its own image reads", writing, ref.raw, allPins))
-		} else {
-			problems = append(problems, fmt.Sprintf("image %q, which no pin writes, is gone after writing the "+
-				"probe digests. One of these pins also sets it: %s", ref.raw, allPins))
-		}
-	}
-	defaultRefs := normalizedSet(defaults)
-	for _, ref := range refs {
-		if !probes.Has(ref.digest) && !defaultRefs.Has(ref.normalized) {
-			problems = append(problems, fmt.Sprintf("%s renders image %q, which the default render does not "+
-				"show. Check the path and form of each pin: %s", writing, ref.raw, allPins))
+	for i, p := range pins {
+		if !landed[i] {
+			problems = append(problems, fmt.Sprintf("%s: writing probe digest %s does not render the image at that "+
+				"digest. Point the pin at a value the chart reads for this image, in the form that value takes",
+				all[i], p.digest))
 		}
 	}
 	return problems, nil
+}
+
+// shown names the reference a render shows at a site, or says it shows none.
+func shown(ref string, ok bool) string {
+	if !ok {
+		return "no image"
+	}
+	return fmt.Sprintf("%q", ref)
 }
 
 // probeValues returns the values that write each pin's own probe digest
@@ -385,18 +327,14 @@ func parseRenderedRef(raw string) renderedRef {
 	return ref
 }
 
-// renderedRefs returns the images in render other than driver descriptors,
-// sorted as written.
-func renderedRefs(render []byte) ([]renderedRef, error) {
-	set, err := bom.ExtractImageSetFromYAML(render)
-	if err != nil {
-		return nil, err
-	}
-	refs := make([]renderedRef, 0, len(set.Images))
-	for _, i := range set.Images {
+// siteRefs returns the images of sites, each once, sorted as written.
+func siteRefs(sites map[string]string) []renderedRef {
+	images := sets.List(sets.New(slices.Collect(maps.Values(sites))...))
+	refs := make([]renderedRef, 0, len(images))
+	for _, i := range images {
 		refs = append(refs, parseRenderedRef(i))
 	}
-	return refs, nil
+	return refs
 }
 
 // normalizedSet returns the normalized forms of refs.

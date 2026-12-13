@@ -110,10 +110,9 @@ values path that renders each, and update that file.
 `TestDeclaredImagesAnchored` fails `make test` until the file has an entry
 for the new version, but it checks only that the entry exists and parses,
 not that what it lists matches the new version. `make bom-docs` checks
-which images a `rendered` list names and that each pin pins its own image,
-for each version it surveys. Re-reading the launched images, and
-confirming that no pin path also sets a workload of another image, are
-still done by hand.
+which images a `rendered` list names and that writing every pin together,
+as a bundle does, sets each value only to its own image's digest, for each
+version it surveys, so re-reading the launched images is a manual check.
 
 Unlike the `.settings.yaml` manager, these annotations carry `registryUrl`
 inline:

@@ -36,7 +36,12 @@ var fakePinnedImage = "example.com/op/pinned:1.0.0@sha256:" + strings.Repeat("a"
 // the values a chart would:
 //   - app, app2 and app3 read app.image, app2.image and app3.image as the
 //     whole reference.
-//   - appside renders the app image, reading appside.tag.
+//   - appside renders the app image, reading appside.tag, and app2side renders
+//     the app2 image, reading app2side.tag.
+//   - optional renders only when optional.image is set, reading it as the
+//     whole reference.
+//   - toggled renders example.com/op/toggled:1.0.0 only when app.image is set,
+//     and vanish renders example.com/op/vanish:1.0.0 only when it is not.
 //   - twin1 and twin2 render example.com/op/twin, tagged 1 and 2. twin1 reads
 //     twin1.digest, and twin1.tag unless it is empty. twin2 reads twin2.image
 //     as the whole reference, and otherwise twin2.tag.
@@ -60,16 +65,14 @@ var fakePinnedImage = "example.com/op/pinned:1.0.0@sha256:" + strings.Repeat("a"
 //   - any other name renders example.com/op/<name>:1.0.0, which no value sets.
 //
 // extra holds YAML documents the render appends. A render without values
-// returns defaultErr when it is set. The first render with values returns
-// probeErr when it is set, and otherwise probeOut when that is set. Each later
-// render with values returns aloneErr when it is set.
+// returns defaultErr when it is set. A render with values returns probeErr
+// when it is set, and otherwise probeOut when that is set.
 type fakeChart struct {
 	images     []string
 	extra      string
 	defaultErr error
 	probeErr   error
 	probeOut   string
-	aloneErr   error
 	inputs     []helm.ChartInput
 }
 
@@ -90,16 +93,13 @@ spec:
 `
 
 func (f *fakeChart) Render(_ context.Context, in helm.ChartInput) ([]byte, error) {
-	later := slices.ContainsFunc(f.inputs, func(prev helm.ChartInput) bool { return prev.Values != nil })
 	f.inputs = append(f.inputs, in)
 	switch {
 	case in.Values == nil && f.defaultErr != nil:
 		return nil, f.defaultErr
-	case in.Values != nil && later && f.aloneErr != nil:
-		return nil, f.aloneErr
-	case in.Values != nil && !later && f.probeErr != nil:
+	case in.Values != nil && f.probeErr != nil:
 		return nil, f.probeErr
-	case in.Values != nil && !later && f.probeOut != "":
+	case in.Values != nil && f.probeOut != "":
 		return []byte(f.probeOut), nil
 	}
 	value := func(valuePath, def string) string {
@@ -119,6 +119,8 @@ func (f *fakeChart) Render(_ context.Context, in helm.ChartInput) ([]byte, error
 			image = value(name+".image", image)
 		case "appside":
 			image = "example.com/op/app:" + value("appside.tag", "1.0.0")
+		case "app2side":
+			image = "example.com/op/app2:" + value("app2side.tag", "1.0.0")
 		case "twin1":
 			tag := value("twin1.tag", "1")
 			image = "example.com/op/twin:" + tag
@@ -173,6 +175,19 @@ func (f *fakeChart) Render(_ context.Context, in helm.ChartInput) ([]byte, error
 			image = "example.com/op/digestonly@sha256:" + strings.Repeat("b", 64)
 		case "pinned":
 			image = fakePinnedImage
+		case "optional":
+			image = value("optional.image", "")
+		case "toggled":
+			if value("app.image", "") == "" {
+				image = ""
+			}
+		case "vanish":
+			if value("app.image", "") != "" {
+				image = ""
+			}
+		}
+		if image == "" {
+			continue
 		}
 		fmt.Fprintf(&b, "      - name: %s\n        image: %q\n", name, image)
 	}
@@ -227,7 +242,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 	loggerProbe0 := probeDigest("example.com/op/logger:1.0.0", 0)
 	loggerProbe1 := probeDigest("example.com/op/logger:1.0.0", 1)
 	app2Probe := probeDigest("example.com/op/app2:1.0.0", 0)
-	appSideProbe := probeDigest("example.com/op/app:1.0.0", 1)
+	appProbe1 := probeDigest("example.com/op/app:1.0.0", 1)
 	app2Item := `{image: "example.com/op/app2:1.0.0", pins: [{reference: app2.image}]}`
 	appValues := map[string]any{"app": map[string]any{"image": "example.com/op/app@" + appProbe}}
 	app2Values := map[string]any{"app2": map[string]any{"image": "example.com/op/app2@" + app2Probe}}
@@ -238,7 +253,6 @@ func TestVerifyRenderedPins(t *testing.T) {
 		extra      string           // YAML documents the render appends
 		probeErr   error            // error of the probe render
 		probeOut   string           // output of the probe render, the chart's when empty
-		aloneErr   error            // error of each render of one item
 		wantMsgs   []string         // substrings of the error, none when it passes
 		wantOnce   string           // a substring the error contains exactly once
 		wantProbes []map[string]any // values of each probe render in order, unchecked when nil
@@ -277,8 +291,9 @@ func TestVerifyRenderedPins(t *testing.T) {
 			file:       renderedFixture(`{image: "example.com/op/logger:1.0.0", pins: [{tag: logger.a.tag}]}`),
 			images:     []string{"logger1", "logger2"},
 			wantRender: 1,
-			wantMsgs: []string{`image "example.com/op/logger:1.0.0" still renders by tag after writing a probe ` +
-				`digest through each of its pins. Add a pin for every value that renders it`},
+			wantMsgs: []string{`image "example.com/op/logger:1.0.0" at Deployment:spec.template.spec.containers[logger2].image ` +
+				`still renders "example.com/op/logger:1.0.0" after writing a probe digest through each of its pins. Add a pin ` +
+				`for the value that renders it there`},
 		},
 		{
 			name:       "second pin of an item that pins nothing",
@@ -287,36 +302,32 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantRender: 1,
 			wantMsgs: []string{`image "example.com/op/logger:1.0.0" with pin tag logger.c.tag: writing probe digest ` +
 				loggerProbe1 + " does not render the image at that digest",
-				`image "example.com/op/logger:1.0.0" still renders by tag`},
+				`image "example.com/op/logger:1.0.0" at Deployment:spec.template.spec.containers[logger2].image still renders`},
 			wantOnce: "does not render the image at that digest",
 		},
-		// A reference pin writes its own repository, so swapped reference paths
-		// pass the render that writes every pin. Each item with a reference pin
-		// is then rendered alone.
+		// A reference pin writes its own repository, and within one repository a
+		// tag pin or a digest pin with clearTag decides the image too, so these
+		// swaps fail only because each site is compared with the default render.
 		{
 			name:       "two reference items with correct paths",
 			file:       renderedFixture(appItem, app2Item),
 			images:     []string{"app", "app2"},
-			wantRender: 3,
-			wantProbes: []map[string]any{
-				{"app": appValues["app"], "app2": app2Values["app2"]},
-				appValues,
-				app2Values,
-			},
+			wantRender: 1,
+			wantProbes: []map[string]any{{"app": appValues["app"], "app2": app2Values["app2"]}},
 		},
 		{
 			name: "two reference items with swapped paths",
 			file: renderedFixture(`{image: "example.com/op/app:1.0.0", pins: [{reference: app2.image}]}`,
 				`{image: "example.com/op/app2:1.0.0", pins: [{reference: app.image}]}`),
 			images:     []string{"app", "app2"},
-			wantRender: 3,
+			wantRender: 1,
 			wantMsgs: []string{
-				`writing only the pins of image "example.com/op/app:1.0.0" changes image ` +
-					`"example.com/op/app2:1.0.0", so a path of one of these pins sets that image: image ` +
-					`"example.com/op/app:1.0.0" with pin reference app2.image`,
-				`writing only the pins of image "example.com/op/app2:1.0.0" changes image ` +
-					`"example.com/op/app:1.0.0", so a path of one of these pins sets that image: image ` +
-					`"example.com/op/app2:1.0.0" with pin reference app.image`,
+				`image "example.com/op/app:1.0.0" with pin reference app2.image: writing probe digest ` + appProbe +
+					` renders example.com/op/app@` + appProbe + ` at Deployment:spec.template.spec.containers[app2].image, ` +
+					`which held image "example.com/op/app2:1.0.0" in the default render. The path sets that image`,
+				`image "example.com/op/app2:1.0.0" with pin reference app.image: writing probe digest ` + app2Probe +
+					` renders example.com/op/app2@` + app2Probe + ` at Deployment:spec.template.spec.containers[app].image, ` +
+					`which held image "example.com/op/app:1.0.0" in the default render`,
 			},
 		},
 		{
@@ -325,25 +336,22 @@ func TestVerifyRenderedPins(t *testing.T) {
 				`{image: "example.com/op/app2:1.0.0", pins: [{reference: app3.image}]}`,
 				`{image: "example.com/op/app3:1.0.0", pins: [{reference: app.image}]}`),
 			images:     []string{"app", "app2", "app3"},
-			wantRender: 4,
+			wantRender: 1,
 			wantMsgs: []string{
-				`writing only the pins of image "example.com/op/app:1.0.0" changes image "example.com/op/app2:1.0.0"`,
-				`writing only the pins of image "example.com/op/app2:1.0.0" changes image "example.com/op/app3:1.0.0"`,
-				`writing only the pins of image "example.com/op/app3:1.0.0" changes image "example.com/op/app:1.0.0"`,
+				`at Deployment:spec.template.spec.containers[app2].image, which held image "example.com/op/app2:1.0.0"`,
+				`at Deployment:spec.template.spec.containers[app3].image, which held image "example.com/op/app3:1.0.0"`,
+				`at Deployment:spec.template.spec.containers[app].image, which held image "example.com/op/app:1.0.0"`,
 			},
 		},
-		// Within one repository the tag form and the digest form with clearTag
-		// also decide which image renders, so items that share a repository
-		// are rendered alone too.
 		{
 			name: "tag form swap within one repository",
 			file: renderedFixture(`{image: "example.com/op/twin:1", pins: [{tag: twin2.tag}]}`,
 				`{image: "example.com/op/twin:2", pins: [{tag: twin1.tag}]}`),
 			images:     []string{"twin1", "twin2"},
-			wantRender: 3,
+			wantRender: 1,
 			wantMsgs: []string{
-				`writing only the pins of image "example.com/op/twin:1" changes image "example.com/op/twin:2"`,
-				`writing only the pins of image "example.com/op/twin:2" changes image "example.com/op/twin:1"`,
+				`at Deployment:spec.template.spec.containers[twin1].image, which held image "example.com/op/twin:1"`,
+				`at Deployment:spec.template.spec.containers[twin2].image, which held image "example.com/op/twin:2"`,
 			},
 		},
 		{
@@ -351,17 +359,17 @@ func TestVerifyRenderedPins(t *testing.T) {
 			file: renderedFixture(`{image: "example.com/op/twin:1", pins: [{tag: twin1.tag}]}`,
 				`{image: "example.com/op/twin:2", pins: [{tag: twin2.tag}]}`),
 			images:     []string{"twin1", "twin2"},
-			wantRender: 3,
+			wantRender: 1,
 		},
 		{
 			name: "digest with clearTag and reference swapped within one repository",
 			file: renderedFixture(`{image: "example.com/op/twin:1", pins: [{reference: twin2.image}]}`,
 				`{image: "example.com/op/twin:2", pins: [{digest: twin1.digest, clearTag: twin1.tag}]}`),
 			images:     []string{"twin1", "twin2"},
-			wantRender: 3,
+			wantRender: 1,
 			wantMsgs: []string{
-				`writing only the pins of image "example.com/op/twin:1" changes image "example.com/op/twin:2"`,
-				`writing only the pins of image "example.com/op/twin:2" changes image "example.com/op/twin:1"`,
+				`at Deployment:spec.template.spec.containers[twin1].image, which held image "example.com/op/twin:1"`,
+				`at Deployment:spec.template.spec.containers[twin2].image, which held image "example.com/op/twin:2"`,
 			},
 		},
 		{
@@ -369,7 +377,53 @@ func TestVerifyRenderedPins(t *testing.T) {
 			file: renderedFixture(`{image: "example.com/op/twin:1", pins: [{digest: twin1.digest, clearTag: twin1.tag}]}`,
 				`{image: "example.com/op/twin:2", pins: [{reference: twin2.image}]}`),
 			images:     []string{"twin1", "twin2"},
-			wantRender: 3,
+			wantRender: 1,
+		},
+		// app2 also renders at app2side, so it stays in the render while app's
+		// extra pin replaces it at containers[app2].
+		{
+			name: "extra pin that sets a value of an image whose own pin covers its other value",
+			file: renderedFixture(`{image: "example.com/op/app:1.0.0", pins: [{reference: app.image}, {reference: app2.image}]}`,
+				`{image: "example.com/op/app2:1.0.0", pins: [{tag: app2side.tag}]}`),
+			images:     []string{"app", "app2", "app2side"},
+			wantRender: 1,
+			wantMsgs: []string{`image "example.com/op/app:1.0.0" with pin reference app2.image: writing probe digest ` +
+				appProbe1 + ` renders example.com/op/app@` + appProbe1 + ` at Deployment:spec.template.spec.containers[app2].image, ` +
+				`which held image "example.com/op/app2:1.0.0" in the default render`},
+		},
+		{
+			name: "extra pin that sets one of two values of a blocked image",
+			file: renderedFixture(`{image: "example.com/op/app:1.0.0", pins: [{reference: app.image}, {reference: app2.image}]}`,
+				`{image: "example.com/op/app2:1.0.0", blockedBy: "https://example.com/1"}`),
+			images:     []string{"app", "app2", "app2side"},
+			wantRender: 1,
+			wantMsgs: []string{`at Deployment:spec.template.spec.containers[app2].image, which held image ` +
+				`"example.com/op/app2:1.0.0" in the default render`},
+		},
+		{
+			name:       "pin that renders a value the default render does not show",
+			file:       renderedFixture(`{image: "example.com/op/app:1.0.0", pins: [{reference: app.image}, {reference: optional.image}]}`),
+			images:     []string{"app", "optional"},
+			wantRender: 1,
+			wantMsgs: []string{`image "example.com/op/app:1.0.0" with pin reference optional.image: writing probe digest ` +
+				appProbe1 + ` renders example.com/op/app@` + appProbe1 + ` at Deployment:spec.template.spec.containers[optional].image, ` +
+				`which shows no image in the default render`},
+		},
+		{
+			name:       "probe values that add an image",
+			file:       renderedFixture(appItem),
+			images:     []string{"app", "toggled"},
+			wantRender: 1,
+			wantMsgs: []string{`writing the probe digests renders image "example.com/op/toggled:1.0.0" at ` +
+				`Deployment:spec.template.spec.containers[toggled].image, which shows no image in the default render`},
+		},
+		{
+			name:       "probe values that remove an image no pin writes",
+			file:       renderedFixture(appItem, `{image: "example.com/op/vanish:1.0.0", blockedBy: "https://example.com/1"}`),
+			images:     []string{"app", "vanish"},
+			wantRender: 1,
+			wantMsgs: []string{`image "example.com/op/vanish:1.0.0" at Deployment:spec.template.spec.containers[vanish].image, ` +
+				`which no pin writes, renders no image after writing the probe digests`},
 		},
 		{
 			name:       "items of the other forms in different repositories",
@@ -378,44 +432,14 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantRender: 1,
 		},
 		{
-			name:       "one reference item beside items of the other forms",
-			file:       renderedFixture(appItem, sidecarItem, agentItem, blockedItem),
-			images:     baseImages,
-			wantRender: 1,
-		},
-		{
-			name: "reference item with a pin of another form, beside a second reference item",
+			name: "reference item with a pin of another form",
 			file: renderedFixture(`{image: "example.com/op/app:1.0.0", pins: [{reference: app.image}, {tag: appside.tag}]}`,
 				app2Item),
 			images:     []string{"app", "appside", "app2"},
-			wantRender: 3,
-			wantProbes: []map[string]any{
-				{"app": appValues["app"], "appside": map[string]any{"tag": "1.0.0@" + appSideProbe}, "app2": app2Values["app2"]},
-				{"app": appValues["app"], "appside": map[string]any{"tag": "1.0.0@" + appSideProbe}},
-				app2Values,
-			},
-		},
-		{
-			name:       "render of one item that fails",
-			file:       renderedFixture(appItem, app2Item),
-			images:     []string{"app", "app2"},
-			aloneErr:   stderrors.New("template: values do not render"),
-			wantRender: 3,
-			wantMsgs: []string{
-				`the chart does not render after writing only the pins of image "example.com/op/app:1.0.0": ` +
-					`template: values do not render. Check the path and form of each pin: image ` +
-					`"example.com/op/app:1.0.0" with pin reference app.image`,
-				`the chart does not render after writing only the pins of image "example.com/op/app2:1.0.0"`,
-			},
-		},
-		{
-			name: "first probe render with a problem makes no further render",
-			file: renderedFixture(appItem, app2Item,
-				`{image: "example.com/op/sidecar:1.0.0", pins: [{tag: sidecar.version}]}`),
-			images:     []string{"app", "app2", "sidecar"},
 			wantRender: 1,
-			wantMsgs: []string{`image "example.com/op/sidecar:1.0.0" with pin tag sidecar.version: writing probe ` +
-				`digest ` + sidecarProbe + " does not render the image at that digest"},
+			wantProbes: []map[string]any{
+				{"app": appValues["app"], "appside": map[string]any{"tag": "1.0.0@" + appProbe1}, "app2": app2Values["app2"]},
+			},
 		},
 		{
 			name:       "image listed in another spelling than the chart renders",
@@ -448,7 +472,8 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantMsgs: []string{
 				`image "example.com/op/sidecar:1.0.0" with pin tag sidecar.version: writing probe digest ` +
 					sidecarProbe + " does not render the image at that digest",
-				`image "example.com/op/sidecar:1.0.0" still renders by tag after writing a probe digest`,
+				`image "example.com/op/sidecar:1.0.0" at Deployment:spec.template.spec.containers[sidecar].image ` +
+					`still renders "example.com/op/sidecar:1.0.0" after writing a probe digest through each of its pins`,
 			},
 		},
 		{
@@ -458,7 +483,10 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     baseImages,
 			wantRender: 1,
 			wantMsgs: []string{`image "example.com/op/sidecar:1.0.0" with pin reference sidecar.tag: writing probe ` +
-				`digest ` + sidecarProbe + " does not render the image at that digest"},
+				`digest ` + sidecarProbe + " does not render the image at that digest",
+				`image "example.com/op/sidecar:1.0.0" at Deployment:spec.template.spec.containers[sidecar].image renders ` +
+					`"example.com/op/sidecar:example.com/op/sidecar@` + sidecarProbe + `" after writing a probe digest ` +
+					`through each of its pins, not one of their digests. Check the path and form of each pin`},
 		},
 		{
 			name:       "reference form on a value that holds the tag of a short name",
@@ -467,7 +495,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantRender: 1,
 			wantMsgs: []string{`image "busybox:1.36" with pin reference hub.tag: writing probe digest ` +
 				probeDigest("busybox:1.36", 0) + " renders busybox:busybox@" + probeDigest("busybox:1.36", 0) +
-				", a tag the form does not give"},
+				" at Deployment:spec.template.spec.containers[hub].image, a reference the form does not give"},
 		},
 		{
 			name:       "clearTag path the chart does not read",
@@ -482,31 +510,28 @@ func TestVerifyRenderedPins(t *testing.T) {
 			file:       renderedFixture(sidecarItem),
 			images:     []string{"sidecar", "fixed"},
 			wantRender: 1,
-			wantMsgs: []string{`image "example.com/op/sidecar:1.0.0" still renders by tag after writing a probe ` +
-				`digest through each of its pins`},
+			wantMsgs: []string{`image "example.com/op/sidecar:1.0.0" at Deployment:spec.template.spec.containers[fixed].image ` +
+				`still renders "example.com/op/sidecar:1.0.0" after writing a probe digest through each of its pins`},
 		},
 		{
 			name:       "clearTag that also clears the tag of another image",
 			file:       renderedFixture(agentItem, `{image: "example.com/op/helper:1.0.0", blockedBy: "https://example.com/1"}`),
 			images:     []string{"agent", "helper"},
 			wantRender: 1,
-			wantMsgs: []string{`image "example.com/op/helper:1.0.0", which no pin writes, is gone after writing ` +
-				`the probe digests. One of these pins also sets it: image "example.com/op/agent:1.0.0" with pin ` +
-				`digest agent.digest and clearTag agent.tag`,
-				`writing the probe digests renders image "example.com/op/helper:", which the default render does ` +
-					`not show. Check the path and form of each pin: image "example.com/op/agent:1.0.0" with pin ` +
-					`digest agent.digest and clearTag agent.tag`},
+			wantMsgs: []string{`image "example.com/op/helper:1.0.0" at Deployment:spec.template.spec.containers[helper].image, ` +
+				`which no pin writes, renders "example.com/op/helper:" after writing the probe digests. One of these ` +
+				`pins also sets it: image "example.com/op/agent:1.0.0" with pin digest agent.digest and clearTag agent.tag`},
 		},
 		{
-			name: "probe digest lands on a second repository",
+			name: "probe digest lands on a value of another image",
 			file: renderedFixture(`{image: "example.com/op/x:1.0.0", pins: [{tag: global.tag}]}`,
 				`{image: "example.com/op/y:1.0.0", blockedBy: "https://example.com/1"}`),
 			images:     []string{"x", "y"},
 			wantRender: 1,
-			wantMsgs: []string{`image "example.com/op/x:1.0.0" with pin tag global.tag: probe digest ` +
-				probeDigest("example.com/op/x:1.0.0", 0) + " also lands on example.com/op/y. Pin with a value only " +
-				"this image reads",
-				`image "example.com/op/y:1.0.0", which no pin writes, is gone after writing the probe digests`},
+			wantMsgs: []string{`image "example.com/op/x:1.0.0" with pin tag global.tag: writing probe digest ` +
+				probeDigest("example.com/op/x:1.0.0", 0) + " renders example.com/op/y:1.0.0@" +
+				probeDigest("example.com/op/x:1.0.0", 0) + ` at Deployment:spec.template.spec.containers[y].image, ` +
+				`which held image "example.com/op/y:1.0.0" in the default render`},
 		},
 		{
 			name:       "digest form on a chart that drops the tag",
@@ -521,7 +546,8 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantRender: 1,
 			wantMsgs: []string{`image "example.com/op/vtag:v1.0.0" with pin tag vtag.tag: writing probe digest ` +
 				probeDigest("example.com/op/vtag:v1.0.0", 0) + " renders example.com/op/vtag:vv1.0.0@" +
-				probeDigest("example.com/op/vtag:v1.0.0", 0) + ", a tag the form does not give"},
+				probeDigest("example.com/op/vtag:v1.0.0", 0) + " at Deployment:spec.template.spec.containers[vtag].image, " +
+				"a reference the form does not give"},
 		},
 		{
 			name:       "chart does not render with the probe values",
@@ -529,7 +555,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     baseImages,
 			probeErr:   stderrors.New("template: values do not render"),
 			wantRender: 1,
-			wantMsgs: []string{"the chart does not render after writing the probe digests: template: " +
+			wantMsgs: []string{"the chart does not render with a probe digest written to each pin path: template: " +
 				`values do not render. Check the path and form of each pin: image "example.com/op/app:1.0.0" with pin ` +
 				`reference app.image; image "example.com/op/sidecar:1.0.0" with pin tag sidecar.tag; image ` +
 				`"example.com/op/agent:1.0.0" with pin digest agent.digest and clearTag agent.tag`},
@@ -540,7 +566,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     baseImages,
 			probeOut:   ":\n  - [\n",
 			wantRender: 1,
-			wantMsgs:   []string{"read images of the render after writing the probe digests"},
+			wantMsgs:   []string{"read images of the render with probe digests"},
 		},
 		{
 			name:       "incomplete list",
@@ -647,8 +673,7 @@ charts:
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			root := declaredTree(t, tt.file)
-			chart := &fakeChart{images: tt.images, extra: tt.extra, probeErr: tt.probeErr, probeOut: tt.probeOut,
-				aloneErr: tt.aloneErr}
+			chart := &fakeChart{images: tt.images, extra: tt.extra, probeErr: tt.probeErr, probeOut: tt.probeOut}
 			err := verifyRenderedPins(context.Background(), root, helmOp(), chart, chart.defaultRender(t))
 			if len(tt.wantMsgs) == 0 {
 				if err != nil {
@@ -711,32 +736,22 @@ func TestVerifyRenderedPinsProbeRenderStops(t *testing.T) {
 	cancel()
 	timedOut := errors.New(errors.ErrCodeTimeout, "helm template timed out")
 	stopped := errors.New(errors.ErrCodeCanceled, "helm template canceled")
-	oneReference := renderedFixture(appItem, sidecarItem, agentItem, blockedItem)
-	twoReference := renderedFixture(appItem, `{image: "example.com/op/app2:1.0.0", pins: [{reference: app2.image}]}`)
+	file := renderedFixture(appItem, sidecarItem, agentItem, blockedItem)
 	tests := []struct {
 		name        string
 		ctx         context.Context
-		file        string
-		images      []string
 		probeErr    error
-		aloneErr    error
 		wantCode    errors.ErrorCode
 		wantRenders int
 	}{
-		{"probe render times out", context.Background(), oneReference, baseImages, timedOut, nil,
-			errors.ErrCodeTimeout, 1},
-		{"probe render canceled", context.Background(), oneReference, baseImages, stopped, nil,
-			errors.ErrCodeCanceled, 1},
-		{"context canceled", canceled, oneReference, baseImages, nil, nil, errors.ErrCodeCanceled, 1},
-		{"render of one item times out", context.Background(), twoReference, []string{"app", "app2"}, nil, timedOut,
-			errors.ErrCodeTimeout, 2},
-		{"render of one item canceled", context.Background(), twoReference, []string{"app", "app2"}, nil, stopped,
-			errors.ErrCodeCanceled, 2},
+		{"probe render times out", context.Background(), timedOut, errors.ErrCodeTimeout, 1},
+		{"probe render canceled", context.Background(), stopped, errors.ErrCodeCanceled, 1},
+		{"context canceled", canceled, nil, errors.ErrCodeCanceled, 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			chart := &fakeChart{images: tt.images, probeErr: tt.probeErr, aloneErr: tt.aloneErr}
-			err := verifyRenderedPins(tt.ctx, declaredTree(t, tt.file), helmOp(), chart, chart.defaultRender(t))
+			chart := &fakeChart{images: baseImages, probeErr: tt.probeErr}
+			err := verifyRenderedPins(tt.ctx, declaredTree(t, file), helmOp(), chart, chart.defaultRender(t))
 			errorstest.WantReportedCode(t, err, tt.wantCode)
 			if len(chart.inputs) != tt.wantRenders {
 				t.Errorf("renders = %d, want %d", len(chart.inputs), tt.wantRenders)
