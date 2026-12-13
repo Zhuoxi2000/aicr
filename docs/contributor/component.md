@@ -813,17 +813,21 @@ charts:
   that held a pinned image must carry the digest of one of that image's
   pins, and every other value must render the same image, in any spelling.
   So a path that sets a value of another image fails, even when that image
-  still renders elsewhere. The pins are written together, as a bundle writes them, so the
-  check shows what writing every pin does to each value, not what one pin
-  does without the others, such as set a value another image reads only
-  when its own pin is absent. The check needs each object to keep its
-  apiVersion, kind, namespace and name when a pin is written, so a chart
-  that names an object from its image reference fails it. The `reference`
-  form and the `digest` form with `clearTag` give no tag, the `tag` form
-  keeps the image's tag, and the `digest` form alone may do either. A
-  `blockedBy` item is not probed, so a list of only `blockedBy` items makes
-  no probe render. The failure names the component, chart version and
-  image, the value it was found at, and the path of a pin that fails.
+  still renders elsewhere. The pins are written together, as a bundle
+  writes them, so the check shows what writing every pin does to each
+  value, not what one pin does without the others, such as set a value
+  another image reads only when its own pin is absent. The check needs
+  each object to keep its apiVersion, kind, namespace and name when a pin
+  is written, so a chart that names an object from its image reference
+  fails it. An image a container passes as `--flag=image` in `args` or
+  `command` is found by its flag. One passed there any other way, such as
+  after a separate `--flag` element, is found by its position, so it must
+  keep its position when a pin is written. The `reference` form and the
+  `digest` form with `clearTag` give no tag, the `tag` form keeps the
+  image's tag, and the `digest` form alone may do either. A `blockedBy`
+  item is not probed, so a list of only `blockedBy` items makes no probe
+  render. The failure names the component, chart version and image, the
+  value it was found at, and the path of a pin that fails.
   `make bom-pinning-check` runs the BOM with `-skip-helm`, so it does not
   run this check, and neither does `make test`. The check covers the
   images the BOM lists. A reference with no tag, no digest and no registry

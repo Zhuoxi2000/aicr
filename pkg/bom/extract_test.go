@@ -1025,7 +1025,7 @@ func TestContainerValueImagesScansEachMappingOnce(t *testing.T) {
 	}
 	n := doc.Content[0]
 	x := &extraction{containers: map[*yaml.Node]*containerFields{}, scanned: map[*yaml.Node][]passedImage{}}
-	want := []passedImage{{image: "quay.io/team/worker:v1", field: "args", index: 0}}
+	want := []passedImage{{image: "quay.io/team/worker:v1", field: "args", name: "--worker-image", index: 0}}
 	if got := containerValueImages(n, x); !reflect.DeepEqual(got, want) {
 		t.Fatalf("first containerValueImages() = %v, want %v", got, want)
 	}
@@ -1909,6 +1909,27 @@ spec:
 	}
 }
 
+func TestExtractImageSitesFromYAML_ReorderedFlagsSameSites(t *testing.T) {
+	render := func(args ...string) []byte {
+		return []byte(`containers:
+  - name: manager
+    image: example.com/manager:1
+    args: ["` + strings.Join(args, `", "`) + `"]
+`)
+	}
+	before, err := ExtractImageSitesFromYAML(render("--verbose", "--a-image=example.com/a:1", "--b-image=example.com/b:1"))
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	after, err := ExtractImageSitesFromYAML(render("--b-image=example.com/b:1", "--a-image=example.com/a:1"))
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	if !maps.Equal(before, after) {
+		t.Errorf("sites = %v and %v, want the same", before, after)
+	}
+}
+
 func TestExtractImageSitesFromYAML_InvalidYAML(t *testing.T) {
 	_, err := ExtractImageSitesFromYAML([]byte(":\n  - [\n"))
 	errorstest.WantReportedCode(t, err, errors.ErrCodeInvalidRequest)
@@ -2015,13 +2036,16 @@ containers:
 			},
 		},
 		{
-			name: "args and env of one container keep their own positions",
+			name: "args named by flag or index and env by name",
 			doc: `containers:
   - name: manager
     image: example.com/manager:1
     args:
       - --verbose
       - --worker-image=example.com/worker:1
+      - --helper-image
+      - example.com/helper:1
+      - --image.repo=example.com/repo:1
     env:
       - name: A
         value: not-an-image
@@ -2029,9 +2053,27 @@ containers:
         value: example.com/b:1
 `,
 			want: map[string]string{
-				"document:containers[manager].image":   "example.com/manager:1",
-				"document:containers[manager].args[1]": "example.com/worker:1",
-				"document:containers[manager].env[B]":  "example.com/b:1",
+				"document:containers[manager].image":                     "example.com/manager:1",
+				"document:containers[manager].args[--worker-image]":      "example.com/worker:1",
+				"document:containers[manager].args[3]":                   "example.com/helper:1",
+				`document:containers[manager].args[name="--image.repo"]`: "example.com/repo:1",
+				"document:containers[manager].env[B]":                    "example.com/b:1",
+			},
+		},
+		{
+			name: "repeated flags counted over the whole field",
+			doc: `containers:
+  - name: manager
+    image: example.com/manager:1
+    command:
+      - --image
+      - --image=example.com/a:1
+      - --image=example.com/b:1
+`,
+			want: map[string]string{
+				"document:containers[manager].image":              "example.com/manager:1",
+				"document:containers[manager].command[--image]#2": "example.com/a:1",
+				"document:containers[manager].command[--image]#3": "example.com/b:1",
 			},
 		},
 		{

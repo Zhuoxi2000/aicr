@@ -211,8 +211,10 @@ func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
 // one and by its index otherwise. A key with any character other than a
 // letter, digit, "_" or "-" is written quoted in brackets, and such a name, or
 // a name of digits only, as name= and the quoted name in brackets, so no two
-// paths share a site. One template rendered with different
-// values gives the same sites, so two renders can be compared value by value.
+// paths share a site. An image passed in an args or command element as
+// --flag=image is named by its flag, and any other such element by its index.
+// One template rendered with different values gives the same sites, so two
+// renders can be compared value by value.
 func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
 	_, sites, err := extractImages(data, true)
 	return sites, err
@@ -982,15 +984,16 @@ func hasRegistryFirstSegment(v string) bool {
 }
 
 // passedImage is an image a container passes to its process, with the field it
-// is found in and the name or index of its element there. repeat counts the
-// earlier elements of the field with the same name.
+// is found in and the name or index of its element there. The name is the env
+// entry's name or the flag before the "=" of an args or command element.
+// repeat counts the earlier elements of the field with the same name.
 type passedImage struct {
 	image, field, name string
 	index, repeat      int
 }
 
-// leaf returns the site leaf of p, such as args[2], env[HELPER_IMAGE], or
-// env[HELPER]#2 for the second entry named HELPER.
+// leaf returns the site leaf of p, such as args[2], args[--helper-image],
+// env[HELPER_IMAGE], or env[HELPER]#2 for the second entry named HELPER.
 func (p passedImage) leaf() string {
 	leaf := p.field + elementKey(p.name, p.index)
 	if p.repeat > 0 {
@@ -1040,18 +1043,23 @@ func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
 		name   string
 		values []string
 	}{{keyArgs, args}, {keyCommand, command}} {
+		flags := map[string]int{}
 		for i, v := range field.values {
+			var flag string
+			repeat := 0
 			if strings.HasPrefix(v, "-") {
 				// A bare flag is skipped. The element after it is checked on
 				// its own.
-				_, flagValue, ok := strings.Cut(v, "=")
+				var ok bool
+				flag, v, ok = strings.Cut(v, "=")
+				repeat = flags[flag]
+				flags[flag]++
 				if !ok {
 					continue
 				}
-				v = flagValue
 			}
 			if isPassedImage(v) {
-				out = append(out, passedImage{image: v, field: field.name, index: i})
+				out = append(out, passedImage{image: v, field: field.name, name: flag, index: i, repeat: repeat})
 			}
 		}
 	}
