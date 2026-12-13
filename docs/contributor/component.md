@@ -811,9 +811,9 @@ charts:
   value that carries a probe digest must have held that pin's image in the
   first render and show it with the tag the pin's form gives, each value
   that held a pinned image must carry the digest of one of that image's
-  pins, and every other value must render as before. So a path that sets a
-  value of another image fails, even when that image still renders
-  elsewhere. The pins are written together, as a bundle writes them, so the
+  pins, and every other value must render the same image, in any spelling.
+  So a path that sets a value of another image fails, even when that image
+  still renders elsewhere. The pins are written together, as a bundle writes them, so the
   check shows what writing every pin does to each value, not what one pin
   does without the others, such as set a value another image reads only
   when its own pin is absent. The check needs each object to keep its

@@ -42,6 +42,7 @@ var fakePinnedImage = "example.com/op/pinned:1.0.0@sha256:" + strings.Repeat("a"
 //     whole reference.
 //   - toggled renders example.com/op/toggled:1.0.0 only when app.image is set,
 //     and vanish renders example.com/op/vanish:1.0.0 only when it is not.
+//   - respelled renders busybox:1.36, by its full name when app.image is set.
 //   - twin1 and twin2 render example.com/op/twin, tagged 1 and 2. twin1 reads
 //     twin1.digest, and twin1.tag unless it is empty. twin2 reads twin2.image
 //     as the whole reference, and otherwise twin2.tag.
@@ -184,6 +185,11 @@ func (f *fakeChart) Render(_ context.Context, in helm.ChartInput) ([]byte, error
 		case "vanish":
 			if value("app.image", "") != "" {
 				image = ""
+			}
+		case "respelled":
+			image = "busybox:1.36"
+			if value("app.image", "") != "" {
+				image = "docker.io/library/busybox:1.36"
 			}
 		}
 		if image == "" {
@@ -424,6 +430,12 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantRender: 1,
 			wantMsgs: []string{`image "example.com/op/vanish:1.0.0" at apps/v1 Deployment:spec.template.spec.containers[vanish].image, ` +
 				`which no pin writes, renders no image after writing the probe digests`},
+		},
+		{
+			name:       "probe values that respell an image no pin writes",
+			file:       renderedFixture(appItem, `{image: "busybox:1.36", blockedBy: "https://example.com/1"}`),
+			images:     []string{"app", "respelled"},
+			wantRender: 1,
 		},
 		{
 			name:       "items of the other forms in different repositories",

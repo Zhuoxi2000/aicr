@@ -147,7 +147,8 @@ type probePin struct {
 // or none, in the default render, or shows it with a reference the pin's form
 // does not give, for each pin whose digest lands on no site, for each site
 // that held a pinned image and carries none of its pins' digests, and for each
-// other site that changed. A render that fails is a problem, except one that
+// other site whose image changed. Sites compare by normalized reference, so
+// a respelling of the same image is no change. A render that fails is a problem, except one that
 // times out or is canceled, whose error it returns.
 func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Renderer,
 	probed []bom.RenderedImage, defaultSites map[string]string) ([]string, error) {
@@ -210,15 +211,16 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 			}
 			continue
 		}
+		same := inProbe && now.normalized == was.normalized
 		switch {
-		case inDefault && pinned.Has(was.normalized) && after == before:
+		case inDefault && pinned.Has(was.normalized) && same:
 			problems = append(problems, fmt.Sprintf("image %q at %s still renders %q after writing a probe digest "+
 				"through each of its pins. Add a pin for the value that renders it there", before, site, after))
 		case inDefault && pinned.Has(was.normalized):
 			problems = append(problems, fmt.Sprintf("image %q at %s renders %s after writing a probe digest through "+
 				"each of its pins, not one of their digests. Check the path and form of each pin: %s", before, site,
 				shown(after, inProbe), allPins))
-		case inDefault && after != before:
+		case inDefault && !same:
 			problems = append(problems, fmt.Sprintf("image %q at %s, which no pin writes, renders %s after writing "+
 				"the probe digests. One of these pins also sets it: %s", before, site, shown(after, inProbe),
 				allPins))
