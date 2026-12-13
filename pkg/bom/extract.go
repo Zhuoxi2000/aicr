@@ -208,9 +208,10 @@ func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
 // apart from driver descriptors, keyed by the site each is found at. A site
 // names the object by apiVersion, kind, namespace and name, then the path of
 // keys to the value, with a list element named by its name field when it has
-// one and by its index otherwise. A key or name with any character other than
-// a letter, digit, "_" or "-", and a name of digits only, is written quoted in
-// brackets, so no two paths share a site. One template rendered with different
+// one and by its index otherwise. A key with any character other than a
+// letter, digit, "_" or "-" is written quoted in brackets, and such a name, or
+// a name of digits only, as name= and the quoted name in brackets, so no two
+// paths share a site. One template rendered with different
 // values gives the same sites, so two renders can be compared value by value.
 func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
 	_, sites, err := extractImages(data, true)
@@ -628,9 +629,9 @@ func sequenceElement(c *yaml.Node, i int) string {
 	return elementKey(mappingScalar(dealias(c), "name"), i)
 }
 
-// elementKey returns the path key of a list element named name at index i:
-// [name], or ["name"] when the name is not plain or is digits only, or [i]
-// when name is empty.
+// elementKey returns the path key of a list element named name at index i,
+// which is [name], or [name="name"] when the name is not plain or is digits
+// only, or [i] when name is empty.
 func elementKey(name string, i int) string {
 	switch {
 	case name == "":
@@ -638,7 +639,7 @@ func elementKey(name string, i int) string {
 	case plainKey(name) && strings.ContainsFunc(name, func(r rune) bool { return r < '0' || r > '9' }):
 		return "[" + name + "]"
 	}
-	return "[" + strconv.Quote(name) + "]"
+	return "[name=" + strconv.Quote(name) + "]"
 }
 
 // pathKey returns map key k as a path key, k itself when it is plain, and
@@ -981,15 +982,21 @@ func hasRegistryFirstSegment(v string) bool {
 }
 
 // passedImage is an image a container passes to its process, with the field it
-// is found in and the name or index of its element there.
+// is found in and the name or index of its element there. repeat counts the
+// earlier elements of the field with the same name.
 type passedImage struct {
 	image, field, name string
-	index              int
+	index, repeat      int
 }
 
-// leaf returns the site leaf of p, such as args[2] or env[HELPER_IMAGE].
+// leaf returns the site leaf of p, such as args[2], env[HELPER_IMAGE], or
+// env[HELPER]#2 for the second entry named HELPER.
 func (p passedImage) leaf() string {
-	return p.field + elementKey(p.name, p.index)
+	leaf := p.field + elementKey(p.name, p.index)
+	if p.repeat > 0 {
+		leaf += "#" + strconv.Itoa(p.repeat+1)
+	}
+	return leaf
 }
 
 // containerValueImages returns the image references that mapping n passes
@@ -1048,9 +1055,12 @@ func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
 			}
 		}
 	}
+	names := map[string]int{}
 	for i, e := range env {
+		repeat := names[e.Name]
+		names[e.Name]++
 		if isPassedImage(e.Value) && !envShadowed(env, i) {
-			out = append(out, passedImage{image: e.Value, field: keyEnv, name: e.Name, index: i})
+			out = append(out, passedImage{image: e.Value, field: keyEnv, name: e.Name, index: i, repeat: repeat})
 		}
 	}
 	x.scanned[n] = out

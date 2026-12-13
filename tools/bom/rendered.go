@@ -197,8 +197,8 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 			switch {
 			case !inDefault:
 				problems = append(problems, fmt.Sprintf("%s: writing probe digest %s renders %s at %s, which shows "+
-					"no image in the default render. Point the pin at the value that renders this image", all[i],
-					p.digest, after, site))
+					"no image in the default render. Point the pin at the value that renders this image, and check "+
+					"that the chart does not name the object from its image reference", all[i], p.digest, after, site))
 			case was.normalized != p.want.normalized:
 				problems = append(problems, fmt.Sprintf("%s: writing probe digest %s renders %s at %s, which held "+
 					"image %q in the default render. The path sets that image, so point the pin at a value only "+

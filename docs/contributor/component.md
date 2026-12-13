@@ -816,20 +816,23 @@ charts:
   elsewhere. The pins are written together, as a bundle writes them, so the
   check shows what writing every pin does to each value, not what one pin
   does without the others, such as set a value another image reads only
-  when its own pin is absent. The `reference` form and the `digest` form
-  with `clearTag` give no tag, the `tag` form keeps the image's tag, and
-  the `digest` form alone may do either. A `blockedBy` item is not probed,
-  so a list of only `blockedBy` items makes no probe render. The failure
-  names the component, chart version and image, the value it was found
-  at, and the path of a pin that fails. `make bom-pinning-check` runs the
-  BOM with `-skip-helm`, so it does not run this check, and neither does
-  `make test`. The check covers the images the BOM lists. A reference with
-  no tag, no digest and no registry host, such as `busybox`, is not in the
-  BOM, so the list cannot name it yet. An item for it needs a tag, such as
-  `busybox:latest`, and fails as listed but not rendered. Nor does the
-  check cover a driver descriptor, such as a ClusterPolicy `spec.driver`.
-  Its operator completes the tag with the node OS, so no values path pins
-  one image, and the list does not name it.
+  when its own pin is absent. The check needs each object to keep its
+  apiVersion, kind, namespace and name when a pin is written, so a chart
+  that names an object from its image reference fails it. The `reference`
+  form and the `digest` form with `clearTag` give no tag, the `tag` form
+  keeps the image's tag, and the `digest` form alone may do either. A
+  `blockedBy` item is not probed, so a list of only `blockedBy` items makes
+  no probe render. The failure names the component, chart version and
+  image, the value it was found at, and the path of a pin that fails.
+  `make bom-pinning-check` runs the BOM with `-skip-helm`, so it does not
+  run this check, and neither does `make test`. The check covers the
+  images the BOM lists. A reference with no tag, no digest and no registry
+  host, such as `busybox`, is not in the BOM, so the list cannot name it
+  yet. An item for it needs a tag, such as `busybox:latest`, and fails as
+  listed but not rendered. Nor does the check cover a driver descriptor,
+  such as a ClusterPolicy `spec.driver`. Its operator completes the tag
+  with the node OS, so no values path pins one image, and the list does not
+  name it.
 
   Nothing writes these pins yet. Pinning chart-default images when a
   bundle is built follows in

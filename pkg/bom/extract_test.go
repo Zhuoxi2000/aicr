@@ -1941,8 +1941,8 @@ func TestExtractImageSitesFromYAML_NoImageReplacesAnother(t *testing.T) {
     image: example.com/b:1
 `,
 			want: map[string]string{
-				"document:items[0].image":   "example.com/a:1",
-				`document:items["0"].image`: "example.com/b:1",
+				"document:items[0].image":        "example.com/a:1",
+				`document:items[name="0"].image`: "example.com/b:1",
 			},
 		},
 		{
@@ -2032,6 +2032,36 @@ containers:
 				"document:containers[manager].image":   "example.com/manager:1",
 				"document:containers[manager].args[1]": "example.com/worker:1",
 				"document:containers[manager].env[B]":  "example.com/b:1",
+			},
+		},
+		{
+			name: "map key and list name that are the same text",
+			doc: `spec:
+  a.b:
+    image: example.com/a:1
+list:
+  - name: a.b
+    image: example.com/b:1
+`,
+			want: map[string]string{
+				`document:spec["a.b"].image`:      "example.com/a:1",
+				`document:list[name="a.b"].image`: "example.com/b:1",
+			},
+		},
+		{
+			name: "repeated env names counted over the whole list",
+			doc: `containers:
+  - name: manager
+    image: example.com/manager:1
+    env:
+      - name: HELPER
+        value: disabled
+      - name: HELPER
+        value: example.com/helper:1
+`,
+			want: map[string]string{
+				"document:containers[manager].image":         "example.com/manager:1",
+				"document:containers[manager].env[HELPER]#2": "example.com/helper:1",
 			},
 		},
 		{
