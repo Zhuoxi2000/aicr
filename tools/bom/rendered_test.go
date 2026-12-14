@@ -504,6 +504,18 @@ func TestVerifyRenderedPins(t *testing.T) {
 				`index in apps/v1 Deployment:spec.template.spec.containers, so the probe cannot tell`},
 		},
 		{
+			name: "one pin at another entry's value in a list found by index that reorders",
+			file: renderedFixture(`{image: "example.com/op/app:1.0.0", pins: [{reference: app2.image}]}`,
+				`{image: "example.com/op/app2:1.0.0", blockedBy: "https://example.com/1"}`),
+			images:  []string{"app", "app2"},
+			unnamed: true,
+			probeOut: "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n" +
+				"      - image: \"example.com/op/app@" + appProbe + "\"\n      - image: \"example.com/op/app:1.0.0\"\n",
+			wantRender: 1,
+			wantMsgs: []string{`image "example.com/op/app2:1.0.0" at apps/v1 Deployment:spec.template.spec.containers[1].image, ` +
+				`which no pin writes, renders "example.com/op/app:1.0.0" after writing the probe digests`},
+		},
+		{
 			name:       "two pinned images in Deployments that share an identity",
 			file:       renderedFixture(appItem, sidecarItem),
 			images:     []string{"app", "sidecar"},
