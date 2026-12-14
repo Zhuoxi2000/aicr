@@ -211,7 +211,7 @@ func (r RenderedImage) checkPinsOrBlocker() ([]string, error) {
 	case r.Pins != nil && r.BlockedBy != nil:
 		return nil, stderrors.New("has both pins and blockedBy. Keep one")
 	case r.Pins == nil && r.BlockedBy == nil:
-		return nil, stderrors.New("needs pins, or a blockedBy URL when no values path can pin it")
+		return nil, stderrors.New("needs pins, or a blockedBy URL when no values path can pin it or the check cannot verify its pin")
 	case r.BlockedBy != nil:
 		return nil, checkBlockedBy(*r.BlockedBy)
 	case len(r.Pins) == 0:

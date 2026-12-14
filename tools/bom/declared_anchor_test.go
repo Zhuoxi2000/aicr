@@ -64,10 +64,12 @@ type componentPins struct {
 //   - Each chart pin the registry or a leaf recipe deploys must resolve to an
 //     entry. A pin bump therefore fails until the file has an entry for the
 //     new pin. The entry only has to parse. make bom-docs checks which
-//     images a rendered list names and that writing every pin together, as
-//     a bundle does, sets each value only to its own image's digest, for
-//     each version it surveys, so re-reading the images the operator
-//     launches at the new pin is a manual check.
+//     images a rendered list names and, for each image value it extracts
+//     from the render, that writing every pin together sets that value only
+//     to its own image's digest. It does not compare driver descriptors, or
+//     the values a launched template reads, so re-reading the images the
+//     operator launches at the new pin, and checking that no pin changes a
+//     driver descriptor or a launched input, is a manual check.
 //   - Each version the BOM surveys must resolve to an entry, so this test and
 //     make bom-docs agree.
 //   - Each entry must match one of those pins, so a stale entry fails.

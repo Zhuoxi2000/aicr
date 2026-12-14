@@ -480,7 +480,8 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     []string{"app", "toggled"},
 			wantRender: 1,
 			wantMsgs: []string{`writing the probe digests renders image "example.com/op/toggled:1.0.0" at ` +
-				`apps/v1 Deployment:spec.template.spec.containers[toggled].image, which shows no image in the default render`},
+				`apps/v1 Deployment:spec.template.spec.containers[toggled].image, which shows no image in the default render`, `the pins written: image "example.com/op/app:1.0.0" with pin reference app.image`},
+			wantOnce: "the pins written: ",
 		},
 		{
 			name:       "probe values that remove an image no pin writes",
@@ -497,13 +498,24 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantRender: 1,
 		},
 		{
+			name:   "probe digest at its own site under another repository",
+			file:   renderedFixture(appItem),
+			images: []string{"app"},
+			probeOut: "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n" +
+				"      - name: app\n        image: \"example.com/op/other@" + appProbe + "\"\n",
+			wantRender: 1,
+			wantMsgs: []string{`image "example.com/op/app:1.0.0" with pin reference app.image: writing probe digest ` +
+				appProbe + ` renders example.com/op/other@` + appProbe + ` at apps/v1 Deployment:spec.template.spec.` +
+				`containers[app].image, a reference the form does not give`},
+		},
+		{
 			name: "two pinned images of one repository found by index",
 			file: renderedFixture(`{image: "example.com/op/twin:1", pins: [{tag: twin1.tag}]}`,
 				`{image: "example.com/op/twin:2", pins: [{tag: twin2.tag}]}`),
 			images:     []string{"twin1", "twin2"},
 			unnamed:    true,
 			wantRender: 1,
-			wantMsgs: []string{`pinned images "example.com/op/twin:1" and "example.com/op/twin:2" are found by index in ` +
+			wantMsgs: []string{`pinned images "example.com/op/twin:1" and "example.com/op/twin:2" are placed by position in ` +
 				`apps/v1 Deployment:spec.template.spec.containers, so the probe cannot tell`},
 		},
 		{
@@ -512,8 +524,8 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     []string{"app", "sidecar"},
 			unnamed:    true,
 			wantRender: 1,
-			wantMsgs: []string{`pinned images "example.com/op/app:1.0.0" and "example.com/op/sidecar:1.0.0" are found by ` +
-				`index in apps/v1 Deployment:spec.template.spec.containers, so the probe cannot tell`,
+			wantMsgs: []string{`pinned images "example.com/op/app:1.0.0" and "example.com/op/sidecar:1.0.0" are placed by ` +
+				`position in apps/v1 Deployment:spec.template.spec.containers, so the probe cannot tell`,
 				"give the others a blockedBy URL for the upstream issue asking the chart to name those entries"},
 		},
 		{
@@ -523,7 +535,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 				`{image: "example.com/op/flagged:1.0.0", blockedBy: "https://example.com/1"}`),
 			images:     []string{"flagged"},
 			wantRender: 1,
-			wantMsgs: []string{`pinned images "example.com/op/fa:1.0.0" and "example.com/op/fb:1.0.0" are found by index ` +
+			wantMsgs: []string{`pinned images "example.com/op/fa:1.0.0" and "example.com/op/fb:1.0.0" are placed by position ` +
 				`in apps/v1 Deployment:spec.template.spec.containers[flagged].args[--image], so the probe cannot tell`},
 		},
 		{
@@ -533,7 +545,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 				`{image: "example.com/op/enved:1.0.0", blockedBy: "https://example.com/1"}`),
 			images:     []string{"enved"},
 			wantRender: 1,
-			wantMsgs: []string{`pinned images "example.com/op/ea:1.0.0" and "example.com/op/eb:1.0.0" are found by index ` +
+			wantMsgs: []string{`pinned images "example.com/op/ea:1.0.0" and "example.com/op/eb:1.0.0" are placed by position ` +
 				`in apps/v1 Deployment:spec.template.spec.containers[enved].env[HELPER], so the probe cannot tell`},
 		},
 		{
@@ -554,8 +566,8 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     []string{"app", "sidecar"},
 			split:      true,
 			wantRender: 1,
-			wantMsgs: []string{`pinned images "example.com/op/app:1.0.0" and "example.com/op/sidecar:1.0.0" are found by ` +
-				`index in documents "apps/v1 Deployment", so the probe cannot tell`},
+			wantMsgs: []string{`pinned images "example.com/op/app:1.0.0" and "example.com/op/sidecar:1.0.0" are placed by ` +
+				`position in documents "apps/v1 Deployment", so the probe cannot tell`},
 		},
 		{
 			name:       "two pinned images in containers that share a name",
@@ -563,8 +575,8 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     []string{"app", "sidecar"},
 			sameName:   true,
 			wantRender: 1,
-			wantMsgs: []string{`pinned images "example.com/op/app:1.0.0" and "example.com/op/sidecar:1.0.0" are found by ` +
-				`index in apps/v1 Deployment:spec.template.spec.containers[same], so the probe cannot tell`},
+			wantMsgs: []string{`pinned images "example.com/op/app:1.0.0" and "example.com/op/sidecar:1.0.0" are placed by ` +
+				`position in apps/v1 Deployment:spec.template.spec.containers[same], so the probe cannot tell`},
 		},
 		{
 			name: "two pinned images that share a site",
@@ -572,15 +584,15 @@ func TestVerifyRenderedPins(t *testing.T) {
 				`{image: "example.com/op/scalar:1.0.0", pins: [{reference: doubled.image}]}`),
 			images:     []string{"doubled"},
 			wantRender: 1,
-			wantMsgs: []string{`pinned images "example.com/op/mapped:1.0.0" and "example.com/op/scalar:1.0.0" are found by ` +
-				`index in apps/v1 Deployment:spec.template.spec.containers[doubled].image, so the probe cannot tell`},
+			wantMsgs: []string{`pinned images "example.com/op/mapped:1.0.0" and "example.com/op/scalar:1.0.0" are placed by ` +
+				`position in apps/v1 Deployment:spec.template.spec.containers[doubled].image, so the probe cannot tell`},
 		},
 		{
 			name:       "more lists with pinned images found by index than the cap",
 			file:       renderedFixture(indexedItems...),
 			extra:      indexedDocs,
 			wantRender: 1,
-			wantMsgs:   []string{"are found by index in v1 Pod p00:spec.containers", "85 more problems like these"},
+			wantMsgs:   []string{"are placed by position in v1 Pod p00:spec.containers", "85 more problems like these"},
 		},
 		{
 			name: "one pinned and one blockedBy image of one repository found by index",
@@ -651,7 +663,9 @@ func TestVerifyRenderedPins(t *testing.T) {
 				`digest ` + sidecarProbe + " does not render the image at that digest",
 				`image "example.com/op/sidecar:1.0.0" at apps/v1 Deployment:spec.template.spec.containers[sidecar].image renders ` +
 					`"example.com/op/sidecar:example.com/op/sidecar@` + sidecarProbe + `" after writing a probe digest ` +
-					`through each of its pins, not one of their digests. Check the path and form of each pin`},
+					`through each of its pins, not one of their digests. Check the path and form of each pin`,
+				`the pins written: image "example.com/op/app:1.0.0" with pin reference app.image`},
+			wantOnce: "the pins written: ",
 		},
 		{
 			name:       "reference form on a value that holds the tag of a short name",
@@ -882,6 +896,51 @@ charts:
 	}
 }
 
+func TestImageRefsListsEachImageOnceSorted(t *testing.T) {
+	t.Parallel()
+	refs := imageRefs([]string{"example.com/b:1", "example.com/a:1", "example.com/b:1"})
+	got := make([]string, 0, len(refs))
+	for _, r := range refs {
+		got = append(got, r.raw)
+	}
+	if want := []string{"example.com/a:1", "example.com/b:1"}; !slices.Equal(got, want) {
+		t.Errorf("imageRefs() = %v, want %v", got, want)
+	}
+}
+
+// TestVerifyRenderedPinsReadsSitesOnlyForPins replaces extractSites, so it is
+// not parallel.
+func TestVerifyRenderedPinsReadsSitesOnlyForPins(t *testing.T) {
+	orig := extractSites
+	t.Cleanup(func() { extractSites = orig })
+	extractSites = func([]byte) (map[string]string, map[string][]string, error) {
+		return nil, nil, errors.New(errors.ErrCodeInvalidRequest, "image sites exceed the budget")
+	}
+	tests := []struct {
+		name    string
+		file    string
+		images  []string
+		wantErr bool
+	}{
+		{"list with no pins reads the image set", renderedFixture(blockedItem), []string{"blocked"}, false},
+		{"list with pins reads the sites", renderedFixture(appItem, blockedItem), []string{"app", "blocked"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chart := &fakeChart{images: tt.images}
+			err := verifyRenderedPins(context.Background(), declaredTree(t, tt.file), helmOp(), chart,
+				chart.defaultRender(t))
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("verifyRenderedPins() error = %v", err)
+				}
+				return
+			}
+			errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "image sites exceed the budget")
+		})
+	}
+}
+
 func TestAmbiguousPinsReportsOutermostList(t *testing.T) {
 	a, b := "example.com/a:1", "example.com/b:1"
 	pins := []probePin{{want: parseRenderedRef(a)}, {want: parseRenderedRef(b)}}
@@ -894,7 +953,7 @@ func TestAmbiguousPinsReportsOutermostList(t *testing.T) {
 	ambiguousPins(pins, sites, lists, func(format string, args ...any) {
 		got = append(got, fmt.Sprintf(format, args...))
 	})
-	if len(got) != 1 || !strings.Contains(got[0], "found by index in d:outer, so") {
+	if len(got) != 1 || !strings.Contains(got[0], "placed by position in d:outer, so") {
 		t.Errorf("problems = %q, want one naming d:outer", got)
 	}
 }

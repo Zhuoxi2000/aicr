@@ -60,7 +60,7 @@ func pinRenderedImage(values map[string]any, item bom.RenderedImage, dgst string
 		return refuse(fmt.Sprintf("%q is not a sha256 digest", dgst))
 	}
 	if item.BlockedBy != nil {
-		return refuse("the image is blocked upstream, so no values path can pin it")
+		return refuse("the image is blocked upstream, because no values path can pin it or its pin cannot be verified")
 	}
 	if len(item.Pins) == 0 {
 		return refuse("the image lists no pins")

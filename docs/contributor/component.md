@@ -817,29 +817,35 @@ charts:
   pins, and every other value must render the same image, in any spelling.
   So a path that sets a value of another image fails, even when that image
   still renders elsewhere. The pins are written together, as a bundle
-  writes them, so the check shows what writing every pin does to each
+  would write them, so the check shows what writing every pin does to each
   value, not what one pin does without the others, such as set a value
   another image reads only when its own pin is absent. The check needs
-  each object to keep its apiVersion, kind, namespace and name when a pin
-  is written, so a chart that names an object from its image reference
-  fails it. An image a container passes as `--flag=image` in `args` or
-  `command` is found by its flag. One passed there any other way, such as
-  after a separate `--flag` element, is found by its position, so it must
-  keep its position when a pin is written. Two or more pinned images found
-  by position in one list fail the check, whatever their repositories,
-  since it cannot tell their pins apart if the chart reorders the list.
-  Position covers an element found by its index, and anything told apart
-  only by the order it appears in: documents with one apiVersion, kind,
-  namespace and name, list elements with one name, images found at one
-  site, and images passed under one repeated flag or env name. Pin one,
-  and give the others a `blockedBy` URL for the upstream issue asking the
-  chart to name those entries. The `reference` form and the `digest` form
-  with `clearTag` give no tag, the `tag` form keeps the image's tag, and
-  the `digest` form alone may do either. A `blockedBy` item is not probed,
-  so a list of only `blockedBy` items makes no probe render. The failure
-  names the component, chart version and image, the value it was found at,
-  and the path of a pin that fails. It lists the first 20 values the probe
-  render gets wrong and counts the rest.
+  every part of a site to stay the same when a pin is written: each
+  object's apiVersion, kind, namespace and name, each list element's name,
+  each env or flag name, and each map key on the path. A chart that
+  derives any of them from the image reference fails it. An image a
+  container passes as `--flag=image` in `args` or `command` is found by its
+  flag. One passed there any other way, such as after a separate `--flag`
+  element, is found by its position, so it must keep its position when a
+  pin is written. Two or more pinned images found by position in one list
+  fail the check, whatever their repositories, since it cannot tell their
+  pins apart if the chart reorders the list. Position covers an element
+  found by its index, and anything told apart only by the order it appears
+  in: documents with one apiVersion, kind, namespace and name, list
+  elements with one name, images found at one site, and images passed
+  under one repeated flag or env name. Pin one, and give the others a
+  `blockedBy` URL for the upstream issue asking the chart to name those
+  entries. The `reference` form and the `digest` form with `clearTag` give
+  no tag, the `tag` form keeps the image's tag, and the `digest` form alone
+  may do either. A `blockedBy` item is not probed, so a list of only
+  `blockedBy` items makes no probe render. The failure names the
+  component and chart version, then lists one problem per line: each image
+  the list names that the chart does not render or the reverse, each value
+  the probe render gets wrong, each pin whose digest lands on no value, and
+  each group of pinned images placed by position. A problem one pin causes
+  names that pin's image and path. When a value changes that no single pin
+  explains, one line at the end names every pin written. The probe lists
+  its first 20 problems and counts the rest.
   `make bom-pinning-check` runs the BOM with `-skip-helm`, so it does not
   run this check, and neither does `make test`. The check covers the
   images the BOM lists. A reference with no tag, no digest and no registry
@@ -973,12 +979,16 @@ when a component in `launchingComponents` has no file. A pin bump
 therefore cannot merge until it adds an entry for the new pin. The test
 checks only that the entry exists and parses, not that what it lists
 matches the new version. `make bom-docs` checks which images a
-`rendered` list names and that writing every pin together, as a bundle
-does, sets each value only to its own image's digest, for each version it
-surveys, so re-reading the images the operator launches at the new pin is
-a manual check. The entry for the old pin goes
-in the same change once nothing pins it. The test
-reads the recipes and the registry only, and renders no chart. In CI it
+`rendered` list names and, for each image value it extracts from the
+render, that writing every pin together sets that value only to its own
+image's digest, for each version it surveys. It does not compare driver
+descriptors, or the env, flag and `imageTag` values a `launched` template
+reads, which it resolves only against the default render. So re-reading
+the images the operator launches at the new pin, and checking that no pin
+changes a driver descriptor or a value a `launched` template reads, is a
+manual check. The entry for the old pin goes in the same change once
+nothing pins it. The test reads the recipes and the registry only, and
+renders no chart. In CI it
 runs in the `Race + coverage` job of the merge gate's `tests` job, which
 runs for every change outside `docs/`, Markdown and `LICENSE`, so a pin
 bump that touches only `recipes/` runs it.

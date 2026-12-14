@@ -48,9 +48,10 @@ import (
 // image must carry the digest of one of that image's pins, and every other
 // site must render as in defaultRender. So a path that sets a value of another
 // image fails, even when that image still renders elsewhere. The pins are
-// written together, as a bundle writes them, so the check shows what writing
-// every pin does to each value, not what one pin does without the others, such
-// as set a value another image reads only when its own pin is absent.
+// written together, as a bundle would write them, so the check shows what
+// writing every pin does to each value, not what one pin does without the
+// others, such as set a value another image reads only when its own pin is
+// absent.
 //
 // It covers the images the BOM lists. A reference with no tag, no digest and
 // no registry host, such as busybox, is not in the BOM, so a list cannot name
@@ -86,7 +87,7 @@ func verifyRenderedPins(ctx context.Context, repoRoot string, c component, r hel
 	var defaultLists map[string][]string
 	var images []string
 	if slices.ContainsFunc(entry.Rendered, func(item bom.RenderedImage) bool { return len(item.Pins) > 0 }) {
-		defaultSites, defaultLists, err = bom.ExtractImageSitesWithListsFromYAML(defaultRender)
+		defaultSites, defaultLists, err = extractSites(defaultRender)
 		images = slices.Collect(maps.Values(defaultSites))
 	} else {
 		var set bom.ImageSet
@@ -148,6 +149,10 @@ func verifyRenderedPins(ctx context.Context, repoRoot string, c component, r hel
 // chart that changes many values the same way still reports a bounded error.
 const maxProbeProblems = 20
 
+// extractSites reads the sites of a default render and the lists that place
+// them by position.
+var extractSites = bom.ExtractImageSitesWithListsFromYAML
+
 // probePin is one pin of a probed item, with the digest the check writes
 // through it.
 type probePin struct {
@@ -160,7 +165,7 @@ type probePin struct {
 // probeProblems renders c with each pin of probed writing its own probe
 // digest, and compares that render with defaultSites site by site. It returns
 // a problem for each list in which ambiguousPins finds pinned images placed by
-// index in defaultLists, for each site that carries a probe digest but held
+// position in defaultLists, for each site that carries a probe digest but held
 // another image, or none, in the default render, or shows it with a reference
 // the pin's form does not give, for each pin whose digest lands on no site,
 // for each site that held a pinned image and carries none of its pins'
@@ -228,7 +233,9 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 			case !inDefault:
 				report("%s: writing probe digest %s renders %s at %s, which shows "+
 					"no image in the default render. Point the pin at the value that renders this image, and check "+
-					"that the chart does not name the object from its image reference", all[i], p.digest, after, site)
+					"that the chart does not derive any part of the site from the image reference: an object's "+
+					"apiVersion, kind, namespace or name, a list element's name, an env or flag name, or a map key",
+					all[i], p.digest, after, site)
 			case was.normalized != p.want.normalized:
 				report("%s: writing probe digest %s renders %s at %s, which held "+
 					"image %q in the default render. The path sets that image, so point the pin at a value only "+
@@ -277,12 +284,13 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 }
 
 // ambiguousPins reports, through report, each list in which the default
-// render places two or more pinned images by index, whatever their
-// repositories. lists holds, for each site, the lists that place it by index,
-// outermost first. Each set of images is reported once, at the outermost list
-// that holds two or more of them. If such a list changes order, an image can
-// move to another element while each index still shows the image it held, so
-// the probe cannot tell whether each pin reaches its own image.
+// render places two or more pinned images by position, whatever their
+// repositories. lists holds, for each site, the lists that place it by
+// position, outermost first. Each set of images is reported once, at the
+// outermost list that holds two or more of them. If such a list changes
+// order, an image can move to another element while each position still shows
+// the image it held, so the probe cannot tell whether each pin reaches its own
+// image.
 func ambiguousPins(pins []probePin, defaultSites map[string]string, lists map[string][]string,
 	report func(format string, args ...any)) {
 
@@ -315,7 +323,7 @@ func ambiguousPins(pins []probePin, defaultSites map[string]string, lists map[st
 		}
 	}
 	for _, l := range sets.List(outermost) {
-		report("pinned images %s are found by index in %s, so the probe cannot tell whether each pin reaches "+
+		report("pinned images %s are placed by position in %s, so the probe cannot tell whether each pin reaches "+
 			"its own image if the chart reorders that list. Pin one of them, and give the others a blockedBy URL "+
 			"for the upstream issue asking the chart to name those entries",
 			strings.Join(quoteAll(sets.List(inList[l])), " and "), l)

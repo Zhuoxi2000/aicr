@@ -110,9 +110,13 @@ values path that renders each, and update that file.
 `TestDeclaredImagesAnchored` fails `make test` until the file has an entry
 for the new version, but it checks only that the entry exists and parses,
 not that what it lists matches the new version. `make bom-docs` checks
-which images a `rendered` list names and that writing every pin together,
-as a bundle does, sets each value only to its own image's digest, for each
-version it surveys, so re-reading the launched images is a manual check.
+which images a `rendered` list names and, for each image value it extracts
+from the render, that writing every pin together sets that value only to
+its own image's digest, for each version it surveys. It does not compare
+driver descriptors, or the env, flag and `imageTag` values a `launched`
+template reads, which it resolves only against the default render. So
+re-reading the launched images, and checking that no pin changes a driver
+descriptor or a value a `launched` template reads, is a manual check.
 
 Unlike the `.settings.yaml` manager, these annotations carry `registryUrl`
 inline:

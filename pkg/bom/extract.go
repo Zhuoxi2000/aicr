@@ -274,8 +274,8 @@ func (b *siteBudget) err() error {
 
 // extractImages walks data for ExtractImageSetFromYAML and, when budget is
 // set, also returns the site of each image, keeping them within budget. When
-// withLists is also set, it returns the lists that name each site's elements
-// by index, as ExtractImageSitesWithListsFromYAML does.
+// withLists is also set, it returns the lists that place each site by
+// position, as ExtractImageSitesWithListsFromYAML does.
 func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, map[string]string,
 	map[string][]string, error) {
 
@@ -314,9 +314,6 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 		}
 		return walkForImages(node, "", x)
 	})
-	if err == nil && budget.exceeded() {
-		err = budget.err()
-	}
 	if err != nil {
 		return ImageSet{}, nil, nil, err
 	}

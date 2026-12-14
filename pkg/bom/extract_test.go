@@ -2114,6 +2114,26 @@ func TestExtractImageSitesWithListsFromYAML(t *testing.T) {
 			},
 		},
 		{
+			name: "objects under items of a kind that is not a List",
+			doc: `apiVersion: example.com/v1
+kind: Bundle
+items:
+  - {apiVersion: v1, kind: Pod, metadata: {name: p}, image: example.com/a:1}
+`,
+			wantSites: map[string]string{`example.com/v1 Bundle:items[object="v1 Pod p"].image`: "example.com/a:1"},
+			wantLists: map[string][]string{},
+		},
+		{
+			name: "List item with a kind but no metadata",
+			doc: `apiVersion: v1
+kind: List
+items:
+  - {kind: Thing, name: t, image: example.com/a:1}
+`,
+			wantSites: map[string]string{"v1 List:items[t].image": "example.com/a:1"},
+			wantLists: map[string][]string{},
+		},
+		{
 			name: "records of a custom resource whose kind ends in List",
 			doc: `apiVersion: example.com/v1
 kind: ImageAllowList
@@ -2210,6 +2230,66 @@ func TestExtractImageSitesFromYAML_SiteBudgetDuringDescriptors(t *testing.T) {
 	}
 	if budget.used > budget.limit+5000 {
 		t.Errorf("kept %d bytes, want the walk to stop within one site of the %d byte limit", budget.used, budget.limit)
+	}
+}
+
+func TestExtractImageSitesFromYAML_SelfMergingDocument(t *testing.T) {
+	_, err := ExtractImageSitesFromYAML([]byte("&self\nkind: Job\nmetadata: {name: j}\n<<: *self\nimage: example.com/a:1\n"))
+	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "image sites exceed")
+}
+
+func TestExtractImageSitesFromYAML_EarlierMergeTargetWins(t *testing.T) {
+	sites, err := ExtractImageSitesFromYAML([]byte("<<: [{kind: A}, {kind: B}]\nmetadata: {name: n}\nimage: example.com/a:1\n"))
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	if want := map[string]string{"A n:image": "example.com/a:1"}; !maps.Equal(sites, want) {
+		t.Errorf("sites = %v, want %v", sites, want)
+	}
+}
+
+func TestExtractImageSitesFromYAML_BudgetCountsSitesListsAndGroups(t *testing.T) {
+	doc := []byte("containers:\n  - image: example.com/a:1\n")
+	site, image, list := "document:containers[0].image", "example.com/a:1", "document:containers"
+	sitesOnly := int64(len(site) + len(image))
+	groups := len("documents\x00document") + len(`documents "document"`) +
+		len(list+"\x00[0]") + len("document:containers[0]") +
+		len("sites\x00"+site) + len(site)
+	withLists := sitesOnly + int64(len(list)+groups)
+	for _, tt := range []struct {
+		name  string
+		lists bool
+		want  int64
+	}{
+		{"sites only", false, sitesOnly},
+		{"with lists", true, withLists},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			budget := newSiteBudget()
+			if _, _, _, err := extractImages(doc, budget, tt.lists); err != nil {
+				t.Fatalf("extractImages() error = %v", err)
+			}
+			if budget.used != tt.want {
+				t.Errorf("budget used = %d, want %d", budget.used, tt.want)
+			}
+		})
+	}
+}
+
+func TestExtractImageSitesFromYAML_AliasVisitsCountOnlyInsideAliases(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("containers:\n")
+	for i := range 50 {
+		fmt.Fprintf(&b, "  - {name: c%d, image: example.com/a:%d}\n", i, i)
+	}
+	if _, _, _, err := extractImages([]byte(b.String()), &siteBudget{limit: 1 << 20, aliasLimit: 1}, true); err != nil {
+		t.Errorf("extractImages() error = %v, want none for a document without aliases", err)
+	}
+	budget := &siteBudget{limit: 1 << 20, aliasLimit: 1000}
+	_, sites, _, err := extractImages([]byte(aliasBomb(6, "{a: b}")), budget, true)
+	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "visits more than 1000")
+	if sites != nil {
+		t.Errorf("sites = %d entries, want nil with the error", len(sites))
 	}
 }
 
