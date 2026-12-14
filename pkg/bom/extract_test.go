@@ -1926,6 +1926,51 @@ func TestKeySetClaim(t *testing.T) {
 	}
 }
 
+// aliasBomb returns a document whose aliases nest depth levels deep, each
+// level using the one below ten times, so it expands to 10^depth images.
+func aliasBomb(depth int) string {
+	var b strings.Builder
+	b.WriteString("l0: &l0 {image: example.com/a:1}\n")
+	for i := 1; i <= depth; i++ {
+		fmt.Fprintf(&b, "l%d: &l%d [%s]\n", i, i, strings.TrimSuffix(strings.Repeat(fmt.Sprintf("*l%d, ", i-1), 10), ", "))
+	}
+	return b.String()
+}
+
+func TestExtractImageSitesFromYAML_SiteBudget(t *testing.T) {
+	embedded := "kind: ConfigMap\ndata:\n  doc: |\n" +
+		"    " + strings.ReplaceAll(strings.TrimSuffix(aliasBomb(4), "\n"), "\n", "\n    ") + "\n"
+	tests := []struct {
+		name    string
+		doc     string
+		limit   int64
+		wantErr bool
+	}{
+		{"within budget", aliasBomb(2), 1 << 20, false},
+		{"aliases past budget", aliasBomb(4), 1 << 16, true},
+		{"aliases past budget in an embedded document", embedded, 1 << 16, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, sites, err := extractImages([]byte(tt.doc), &siteBudget{limit: tt.limit})
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("extractImages() error = %v", err)
+				}
+				if len(sites) != 111 {
+					t.Errorf("got %d sites, want 111", len(sites))
+				}
+				return
+			}
+			errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "image sites exceed")
+		})
+	}
+	set, err := ExtractImageSetFromYAML([]byte(embedded))
+	if err != nil || !slices.Equal(set.Images, []string{"example.com/a:1"}) {
+		t.Errorf("ExtractImageSetFromYAML() = %v, %v, want example.com/a:1 and no error", set.Images, err)
+	}
+}
+
 func TestExtractImageSitesFromYAML_ManyRepeats(t *testing.T) {
 	const n = 2000
 	var b strings.Builder

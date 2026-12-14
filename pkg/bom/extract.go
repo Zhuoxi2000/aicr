@@ -38,6 +38,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/kubernetes/third_party/forked/golang/expansion"
 
+	"aicr.run/pkg/defaults"
 	"aicr.run/pkg/errors"
 )
 
@@ -200,7 +201,7 @@ type ImageSet struct {
 // driver pod, so a ClusterPolicy with spec.driver.enabled=false marks them
 // Disabled.
 func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
-	set, _, err := extractImages(data, false)
+	set, _, err := extractImages(data, nil)
 	return set, err
 }
 
@@ -214,15 +215,34 @@ func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
 // paths share a site. An image passed in an args or command element as
 // --flag=image is named by its flag, and any other such element by its index.
 // One template rendered with different values gives the same sites, so two
-// renders can be compared value by value.
+// renders can be compared value by value. It returns ErrCodeInvalidRequest
+// when the sites and images it keeps exceed defaults.MaxImageSiteBytes.
 func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
-	_, sites, err := extractImages(data, true)
+	_, sites, err := extractImages(data, &siteBudget{limit: defaults.MaxImageSiteBytes})
 	return sites, err
 }
 
-// extractImages walks data for ExtractImageSetFromYAML and, when withSites is
-// set, also returns the site of each image.
-func extractImages(data []byte, withSites bool) (ImageSet, map[string]string, error) {
+// siteBudget counts the bytes of the sites and images an extraction and the
+// extractions of its embedded documents keep, against limit.
+type siteBudget struct {
+	used, limit int64
+}
+
+// exceeded reports whether b has kept more than its limit. A nil b keeps
+// nothing.
+func (b *siteBudget) exceeded() bool {
+	return b != nil && b.used > b.limit
+}
+
+func (b *siteBudget) err() error {
+	return errors.New(errors.ErrCodeInvalidRequest, fmt.Sprintf("image sites exceed %d bytes. A YAML alias is "+
+		"walked at each place it is used, so nested aliases can expand a render into more sites than it has bytes",
+		b.limit))
+}
+
+// extractImages walks data for ExtractImageSetFromYAML and, when budget is
+// set, also returns the site of each image, keeping them within budget.
+func extractImages(data []byte, budget *siteBudget) (ImageSet, map[string]string, error) {
 	data = stripHelmTemplates(data)
 	x := &extraction{
 		seen:       map[string]struct{}{},
@@ -230,7 +250,8 @@ func extractImages(data []byte, withSites bool) (ImageSet, map[string]string, er
 		scanned:    map[*yaml.Node][]passedImage{},
 	}
 	var documents *keySet
-	if withSites {
+	if budget != nil {
+		x.budget = budget
 		x.sites = map[string]string{}
 		x.siteKeys = newKeySet()
 		documents = newKeySet()
@@ -243,6 +264,9 @@ func extractImages(data []byte, withSites bool) (ImageSet, map[string]string, er
 		}
 		return walkForImages(node, "", x)
 	})
+	if err == nil && budget.exceeded() {
+		err = budget.err()
+	}
 	if err != nil {
 		return ImageSet{}, nil, err
 	}
@@ -336,6 +360,7 @@ type extraction struct {
 	scanned    map[*yaml.Node][]passedImage
 	sites      map[string]string
 	siteKeys   *keySet
+	budget     *siteBudget
 	path       []string
 }
 
@@ -361,7 +386,9 @@ func (x *extraction) addPassed(n *yaml.Node) {
 // record maps site to img, with a count appended to a site already taken, so
 // no image replaces another.
 func (x *extraction) record(site, img string) {
-	x.sites[x.siteKeys.claim(site)] = img
+	key := x.siteKeys.claim(site)
+	x.sites[key] = img
+	x.budget.used += int64(len(key) + len(img))
 }
 
 // site returns the site of leaf below the node being walked, or of that node
@@ -483,6 +510,9 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 	if n == nil {
 		return nil
 	}
+	if x.budget.exceeded() {
+		return x.budget.err()
+	}
 	switch n.Kind {
 	case yaml.MappingNode:
 		// First pass: collect sibling scalars for `image`, `repository`,
@@ -597,9 +627,9 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 	if !strings.Contains(n.Value, "\n") {
 		return nil
 	}
-	set, sites, err := extractImages([]byte(n.Value), x.sites != nil)
+	set, sites, err := extractImages([]byte(n.Value), x.budget)
 	if err != nil {
-		if IsInvalidStructuredImageDescriptor(err) {
+		if IsInvalidStructuredImageDescriptor(err) || x.budget.exceeded() {
 			return err
 		}
 		return nil

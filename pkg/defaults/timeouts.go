@@ -1210,6 +1210,13 @@ const (
 	// allocate the whole file into memory.
 	MaxBOMBytes int64 = 8 * 1024 * 1024 // 8 MiB
 
+	// MaxImageSiteBytes caps the sites and image references
+	// bom.ExtractImageSitesFromYAML keeps for one render. A YAML alias is
+	// walked at each place it is used, so nested aliases can expand a small
+	// render into far more sites than it has bytes. 64 MiB bounds such a
+	// render before it exhausts memory.
+	MaxImageSiteBytes int64 = 64 * 1024 * 1024 // 64 MiB
+
 	// MaxClusterExportBytes caps each file tools/mirror-coverage reads, an
 	// `aicr mirror list` document or a `kubectl get pods -o json` export. A
 	// pod export runs about 14 KiB per pod, so 1 GiB holds roughly 75,000
