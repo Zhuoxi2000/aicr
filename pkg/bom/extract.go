@@ -498,7 +498,7 @@ func (x *extraction) addMappings(mappings, keys []*yaml.Node) error {
 			return err
 		}
 		if isLikelyImage(mapped) {
-			x.add(mapped, pathKey(keys[i].Value))
+			x.add(mapped, pathKey(dealias(keys[i]).Value))
 			if x.budget.exceeded() {
 				return x.budget.err()
 			}
@@ -557,11 +557,16 @@ func (x *extraction) record(site, img string, entries []listEntry) {
 	x.budget.used += int64(len(key) + len(img))
 	if x.lists != nil {
 		x.pending[key] = append(entries, listEntry{group: group})
+		x.budget.used += int64(len(entries)+1) * listEntrySize
 		for _, e := range entries {
 			x.budget.used += int64(len(e.list))
 		}
 	}
 }
+
+// listEntrySize is what record charges for each listEntry it keeps, two
+// string headers on a 64-bit platform.
+const listEntrySize = 32
 
 // listEntry is one list that can place a site by position. list is the site
 // of a list that names an element of the site's path by index. group is the
@@ -853,7 +858,9 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			pop := func() {}
 			if x.sites != nil {
-				pop = x.push(pathKey(n.Content[i].Value), "")
+				// An alias key names the path by the key it resolves to, as YAML
+				// reads it, not by its anchor's name.
+				pop = x.push(pathKey(dealias(n.Content[i]).Value), "")
 			}
 			err := walkForImages(n.Content[i+1], n.Content[i].Value, x)
 			pop()
@@ -1371,9 +1378,9 @@ func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
 	if f.image.Decode(&image) != nil || image == "" {
 		return nil
 	}
-	args, argsAt := decodeElements[string](f.args)
-	command, commandAt := decodeElements[string](f.command)
-	env, envAt := decodeElements[envEntry](f.env)
+	args, argsAt := decodeElements[string](f.args, yaml.ScalarNode)
+	command, commandAt := decodeElements[string](f.command, yaml.ScalarNode)
+	env, envAt := decodeElements[envEntry](f.env, yaml.MappingNode)
 	var out []passedImage
 	for _, field := range []struct {
 		name   string
@@ -1420,10 +1427,13 @@ func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
 }
 
 // decodeElements decodes each element of sequence n into a T and returns the
-// values with their indexes in n. An element that does not decode, such as a
-// mapping in a list of strings, is skipped, so the elements after it keep
-// their own indexes. A nil n or one that is not a sequence decodes to none.
-func decodeElements[T any](n *yaml.Node) ([]T, []int) {
+// values with their indexes in n. An element of kind is kept even when one of
+// its members does not decode, as decoding the whole sequence keeps it, so an
+// env entry with a malformed name still yields its value. An element of
+// another kind, such as a mapping in a list of strings, is skipped, so the
+// elements after it keep their own indexes. A nil n or one that is not a
+// sequence decodes to none.
+func decodeElements[T any](n *yaml.Node, kind yaml.Kind) ([]T, []int) {
 	if n == nil {
 		return nil, nil
 	}
@@ -1434,10 +1444,12 @@ func decodeElements[T any](n *yaml.Node) ([]T, []int) {
 	at := make([]int, 0, len(n.Content))
 	for i, c := range n.Content {
 		var v T
-		if c.Decode(&v) == nil {
-			values = append(values, v)
-			at = append(at, i)
+		var typeErr *yaml.TypeError
+		if err := c.Decode(&v); err != nil && (dealias(c).Kind != kind || !stderrors.As(err, &typeErr)) {
+			continue
 		}
+		values = append(values, v)
+		at = append(at, i)
 	}
 	return values, at
 }

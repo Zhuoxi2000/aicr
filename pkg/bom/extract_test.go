@@ -2134,6 +2134,51 @@ items:
 			wantLists: map[string][]string{},
 		},
 		{
+			name: "alias key names the path by the key it resolves to",
+			doc: `names: [&slot worker]
+spec:
+  *slot :
+    image: example.com/a:1
+  slot:
+    image: example.com/b:1
+`,
+			wantSites: map[string]string{
+				"document:spec.worker.image": "example.com/a:1",
+				"document:spec.slot.image":   "example.com/b:1",
+			},
+			wantLists: map[string][]string{},
+		},
+		{
+			name: "env entry whose name does not decode keeps its value",
+			doc: `containers:
+  - name: m
+    image: example.com/m:1
+    env: [junk, {name: [HELPER], value: example.com/helper:1}]
+`,
+			wantSites: map[string]string{
+				"document:containers[m].image":  "example.com/m:1",
+				"document:containers[m].env[1]": "example.com/helper:1",
+			},
+			wantLists: map[string][]string{
+				"document:containers[m].env[1]": {"document:containers[m].env"},
+			},
+		},
+		{
+			name: "scalar where an env entry belongs is skipped",
+			doc: `containers:
+  - name: m
+    image: example.com/m:1
+    env: [{value: example.com/a:1}, junk]
+`,
+			wantSites: map[string]string{
+				"document:containers[m].image":  "example.com/m:1",
+				"document:containers[m].env[0]": "example.com/a:1",
+			},
+			wantLists: map[string][]string{
+				"document:containers[m].env[0]": {"document:containers[m].env"},
+			},
+		},
+		{
 			name: "records of a custom resource whose kind ends in List",
 			doc: `apiVersion: example.com/v1
 kind: ImageAllowList
@@ -2190,6 +2235,19 @@ items:
 			}
 			if !maps.EqualFunc(lists, tt.wantLists, slices.Equal) {
 				t.Errorf("lists = %v, want %v", lists, tt.wantLists)
+			}
+			set, err := ExtractImageSetFromYAML([]byte(tt.doc))
+			if err != nil {
+				t.Fatalf("ExtractImageSetFromYAML() error = %v", err)
+			}
+			if want := slices.Sorted(maps.Keys(maps.Collect(func(yield func(string, bool) bool) {
+				for _, img := range tt.wantSites {
+					if !yield(img, true) {
+						return
+					}
+				}
+			}))); !slices.Equal(set.Images, want) {
+				t.Errorf("ExtractImageSetFromYAML() images = %v, want %v", set.Images, want)
 			}
 		})
 	}
@@ -2255,7 +2313,9 @@ func TestExtractImageSitesFromYAML_BudgetCountsSitesListsAndGroups(t *testing.T)
 	groups := len("documents\x00document") + len(`documents "document"`) +
 		len(list+"\x00[0]") + len("document:containers[0]") +
 		len("sites\x00"+site) + len(site)
-	withLists := sitesOnly + int64(len(list)+groups)
+	// The site keeps three list entries: the document's group, the index
+	// list and its own group.
+	withLists := sitesOnly + int64(len(list)+groups) + 3*listEntrySize
 	for _, tt := range []struct {
 		name  string
 		lists bool
