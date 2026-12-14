@@ -65,11 +65,13 @@ var fakePinnedImage = "example.com/op/pinned:1.0.0@sha256:" + strings.Repeat("a"
 //   - pinned renders an image already pinned by digest, with its tag.
 //   - any other name renders example.com/op/<name>:1.0.0, which no value sets.
 //
-// extra holds YAML documents the render appends. A render without values
+// unnamed renders the containers without names, so their sites name them by
+// index. extra holds YAML documents the render appends. A render without values
 // returns defaultErr when it is set. A render with values returns probeErr
 // when it is set, and otherwise probeOut when that is set.
 type fakeChart struct {
 	images     []string
+	unnamed    bool
 	extra      string
 	defaultErr error
 	probeErr   error
@@ -195,6 +197,10 @@ func (f *fakeChart) Render(_ context.Context, in helm.ChartInput) ([]byte, error
 		if image == "" {
 			continue
 		}
+		if f.unnamed {
+			fmt.Fprintf(&b, "      - image: %q\n", image)
+			continue
+		}
 		fmt.Fprintf(&b, "      - name: %s\n        image: %q\n", name, image)
 	}
 	if f.extra != "" {
@@ -205,7 +211,8 @@ func (f *fakeChart) Render(_ context.Context, in helm.ChartInput) ([]byte, error
 
 func (f *fakeChart) defaultRender(t *testing.T) []byte {
 	t.Helper()
-	out, err := (&fakeChart{images: f.images, extra: f.extra}).Render(context.Background(), helm.ChartInput{})
+	out, err := (&fakeChart{images: f.images, unnamed: f.unnamed, extra: f.extra}).Render(context.Background(),
+		helm.ChartInput{})
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -262,6 +269,7 @@ func TestVerifyRenderedPins(t *testing.T) {
 		name       string
 		file       string // images.yaml of op, none when empty
 		images     []string
+		unnamed    bool             // render the containers without names
 		extra      string           // YAML documents the render appends
 		probeErr   error            // error of the probe render
 		probeOut   string           // output of the probe render, the chart's when empty
@@ -441,6 +449,24 @@ func TestVerifyRenderedPins(t *testing.T) {
 			name:       "probe values that respell an image no pin writes",
 			file:       renderedFixture(appItem, `{image: "busybox:1.36", blockedBy: "https://example.com/1"}`),
 			images:     []string{"app", "respelled"},
+			wantRender: 1,
+		},
+		{
+			name: "two pinned images of one repository found by index",
+			file: renderedFixture(`{image: "example.com/op/twin:1", pins: [{tag: twin1.tag}]}`,
+				`{image: "example.com/op/twin:2", pins: [{tag: twin2.tag}]}`),
+			images:     []string{"twin1", "twin2"},
+			unnamed:    true,
+			wantRender: 1,
+			wantMsgs: []string{`pinned images "example.com/op/twin:1" and "example.com/op/twin:2" share a repository ` +
+				`and are found by index in apps/v1 Deployment:spec.template.spec.containers, so the probe cannot tell`},
+		},
+		{
+			name: "one pinned and one blockedBy image of one repository found by index",
+			file: renderedFixture(`{image: "example.com/op/twin:1", pins: [{tag: twin1.tag}]}`,
+				`{image: "example.com/op/twin:2", blockedBy: "https://example.com/1"}`),
+			images:     []string{"twin1", "twin2"},
+			unnamed:    true,
 			wantRender: 1,
 		},
 		{
@@ -702,7 +728,8 @@ charts:
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			root := declaredTree(t, tt.file)
-			chart := &fakeChart{images: tt.images, extra: tt.extra, probeErr: tt.probeErr, probeOut: tt.probeOut}
+			chart := &fakeChart{images: tt.images, unnamed: tt.unnamed, extra: tt.extra, probeErr: tt.probeErr,
+				probeOut: tt.probeOut}
 			err := verifyRenderedPins(context.Background(), root, helmOp(), chart, chart.defaultRender(t))
 			if len(tt.wantMsgs) == 0 {
 				if err != nil {

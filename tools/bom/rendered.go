@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -160,7 +161,8 @@ type probePin struct {
 // digest, and compares that render with defaultSites site by site. It returns
 // a problem for each site that carries a probe digest but held another image,
 // or none, in the default render, or shows it with a reference the pin's form
-// does not give, for each pin whose digest lands on no site, for each site
+// does not give, for each two pinned images ambiguousPins cannot tell apart,
+// for each pin whose digest lands on no site, for each site
 // that held a pinned image and carries none of its pins' digests, and for each
 // other site whose image changed. Sites compare by normalized reference, so
 // a respelling of the same image is no change. It reports the first
@@ -202,10 +204,10 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 			"each pin: %s", err, allPins)}, nil
 	}
 
-	var problems []string
+	problems := ambiguousPins(pins, defaultSites)
 	omitted := 0
 	report := func(format string, args ...any) {
-		if len(problems) == maxProbeProblems {
+		if len(problems) >= maxProbeProblems {
 			omitted++
 			return
 		}
@@ -271,6 +273,59 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 		problems = append(problems, "the pins written: "+allPins)
 	}
 	return problems, nil
+}
+
+// indexedElement matches a list element a site names by its index.
+var indexedElement = regexp.MustCompile(`\[[0-9]+\]`)
+
+// ambiguousPins returns a problem for each repository with two or more pinned
+// images that the default render places in one list by index. If the list
+// changes order and each pin reaches another of them, every probe digest
+// still lands at an index that held its own image, so the probe cannot tell
+// their pins apart.
+func ambiguousPins(pins []probePin, defaultSites map[string]string) []string {
+	pinned := map[string]string{}
+	for _, p := range pins {
+		pinned[p.want.normalized] = p.want.name
+	}
+	lists := map[string]sets.Set[string]{}
+	for site, image := range defaultSites {
+		ref := parseRenderedRef(image)
+		if _, ok := pinned[ref.normalized]; !ok {
+			continue
+		}
+		for _, loc := range indexedElement.FindAllStringIndex(site, -1) {
+			list := site[:loc[0]]
+			if lists[list] == nil {
+				lists[list] = sets.New[string]()
+			}
+			lists[list].Insert(ref.normalized)
+		}
+	}
+	problems := sets.New[string]()
+	for list, images := range lists {
+		byName := map[string][]string{}
+		for _, img := range sets.List(images) {
+			byName[pinned[img]] = append(byName[pinned[img]], img)
+		}
+		for _, same := range byName {
+			if len(same) > 1 {
+				problems.Insert(fmt.Sprintf("pinned images %s share a repository and are found by index in %s, so "+
+					"the probe cannot tell whether each pin reaches its own image. Pin one of them, and give the "+
+					"others a blockedBy URL", strings.Join(quoteAll(same), " and "), list))
+			}
+		}
+	}
+	return sets.List(problems)
+}
+
+// quoteAll returns each of s quoted.
+func quoteAll(s []string) []string {
+	out := make([]string, 0, len(s))
+	for _, v := range s {
+		out = append(out, strconv.Quote(v))
+	}
+	return out
 }
 
 // shown names the reference a render shows at a site, or says it shows none.
