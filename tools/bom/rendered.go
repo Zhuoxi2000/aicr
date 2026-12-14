@@ -316,7 +316,8 @@ func ambiguousPins(pins []probePin, defaultSites map[string]string, lists map[st
 	}
 	for _, l := range sets.List(outermost) {
 		report("pinned images %s are found by index in %s, so the probe cannot tell whether each pin reaches "+
-			"its own image if the chart reorders that list. Pin one of them, and give the others a blockedBy URL",
+			"its own image if the chart reorders that list. Pin one of them, and give the others a blockedBy URL "+
+			"for the upstream issue asking the chart to name those entries",
 			strings.Join(quoteAll(sets.List(inList[l])), " and "), l)
 	}
 }

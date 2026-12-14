@@ -66,6 +66,9 @@ var fakePinnedImage = "example.com/op/pinned:1.0.0@sha256:" + strings.Repeat("a"
 //   - doubled renders two image keys in one container, a mapping of
 //     example.com/op/mapped reading doubled.tag, then a reference reading
 //     doubled.image.
+//   - flagged passes two --image= flags, reading flaga.image and flagb.image.
+//   - enved passes env HELPER twice, reading enva.image and envb.image, with
+//     a read of the first between them.
 //   - any other name renders example.com/op/<name>:1.0.0, which no value sets.
 //
 // unnamed renders the containers without names, so their sites name them by
@@ -215,6 +218,15 @@ func (f *fakeChart) Render(_ context.Context, in helm.ChartInput) ([]byte, error
 			fmt.Fprintf(&b, "      - name: doubled\n        image:\n          repository: example.com/op/mapped\n"+
 				"          tag: %q\n        image: %q\n", value("doubled.tag", "1.0.0"),
 				value("doubled.image", "example.com/op/scalar:1.0.0"))
+		case name == "flagged":
+			fmt.Fprintf(&b, "      - name: flagged\n        image: %q\n        args: [%q, %q]\n", image,
+				"--image="+value("flaga.image", "example.com/op/fa:1.0.0"),
+				"--image="+value("flagb.image", "example.com/op/fb:1.0.0"))
+		case name == "enved":
+			fmt.Fprintf(&b, "      - name: enved\n        image: %q\n        env:\n"+
+				"          - {name: HELPER, value: %q}\n          - {name: CAPTURE, value: \"$(HELPER)\"}\n"+
+				"          - {name: HELPER, value: %q}\n", image,
+				value("enva.image", "example.com/op/ea:1.0.0"), value("envb.image", "example.com/op/eb:1.0.0"))
 		case f.unnamed:
 			fmt.Fprintf(&b, "      - image: %q\n", image)
 		case f.sameName:
@@ -501,7 +513,28 @@ func TestVerifyRenderedPins(t *testing.T) {
 			unnamed:    true,
 			wantRender: 1,
 			wantMsgs: []string{`pinned images "example.com/op/app:1.0.0" and "example.com/op/sidecar:1.0.0" are found by ` +
-				`index in apps/v1 Deployment:spec.template.spec.containers, so the probe cannot tell`},
+				`index in apps/v1 Deployment:spec.template.spec.containers, so the probe cannot tell`,
+				"give the others a blockedBy URL for the upstream issue asking the chart to name those entries"},
+		},
+		{
+			name: "two pinned images under one repeated flag",
+			file: renderedFixture(`{image: "example.com/op/fa:1.0.0", pins: [{reference: flaga.image}]}`,
+				`{image: "example.com/op/fb:1.0.0", pins: [{reference: flagb.image}]}`,
+				`{image: "example.com/op/flagged:1.0.0", blockedBy: "https://example.com/1"}`),
+			images:     []string{"flagged"},
+			wantRender: 1,
+			wantMsgs: []string{`pinned images "example.com/op/fa:1.0.0" and "example.com/op/fb:1.0.0" are found by index ` +
+				`in apps/v1 Deployment:spec.template.spec.containers[flagged].args[--image], so the probe cannot tell`},
+		},
+		{
+			name: "two pinned images under one repeated env name",
+			file: renderedFixture(`{image: "example.com/op/ea:1.0.0", pins: [{reference: enva.image}]}`,
+				`{image: "example.com/op/eb:1.0.0", pins: [{reference: envb.image}]}`,
+				`{image: "example.com/op/enved:1.0.0", blockedBy: "https://example.com/1"}`),
+			images:     []string{"enved"},
+			wantRender: 1,
+			wantMsgs: []string{`pinned images "example.com/op/ea:1.0.0" and "example.com/op/eb:1.0.0" are found by index ` +
+				`in apps/v1 Deployment:spec.template.spec.containers[enved].env[HELPER], so the probe cannot tell`},
 		},
 		{
 			name: "one pin at another entry's value in a list found by index that reorders",

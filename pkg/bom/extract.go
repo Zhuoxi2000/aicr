@@ -230,10 +230,11 @@ func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
 // returns, and for each site placed by position, the lists that place it,
 // outermost first. A list element without a name and an args or command
 // element without a flag are placed by index, under the site of their list.
-// Objects that share an identity, list elements that share a name, and
-// images that share a site are told apart only by an occurrence count, so
-// each of them is placed by position, the first included, under the shared
-// identity, the list path with the shared name, or the shared site. The lists
+// Objects that share an identity, list elements that share a name, images
+// that share a site, and images passed under one repeated flag or env name
+// are told apart only by an occurrence count, so each of them is placed by
+// position, the first included, under the shared identity, the list path with
+// the shared name, or the shared site without its count. The lists
 // count toward the same budget as the sites.
 func ExtractImageSitesWithListsFromYAML(data []byte) (map[string]string, map[string][]string, error) {
 	_, sites, lists, err := extractImages(data, newSiteBudget(), true)
@@ -515,8 +516,14 @@ func (x *extraction) addPassed(n *yaml.Node) error {
 		}
 		x.seen[p.image] = struct{}{}
 		entries := x.pathEntries()
-		if x.lists != nil && p.name == "" {
+		switch {
+		case x.lists != nil && p.name == "":
 			entries = append(entries, listEntry{list: x.site(p.field)})
+		case x.lists != nil:
+			// The images of one repeated flag or env name are told apart by
+			// their occurrence, so they share a group under the unsuffixed site.
+			named := x.site(p.field + elementKey(p.name, p.index))
+			entries = append(entries, listEntry{group: x.countGroup("passed", named, func() string { return named })})
 		}
 		x.record(x.site(p.leaf()), p.image, entries)
 		if x.budget.exceeded() {
@@ -559,9 +566,15 @@ type claimGroup struct {
 // It returns the key and the group's token, which is empty when x keeps no
 // lists.
 func (x *extraction) claim(keys *keySet, kind, base string, label func() string) (string, string) {
-	key := keys.claim(base)
+	return keys.claim(base), x.countGroup(kind, base, label)
+}
+
+// countGroup counts one member in the group of kind and base, whose label is
+// made by label the first time, and returns the group's token. It returns ""
+// when x keeps no lists.
+func (x *extraction) countGroup(kind, base string, label func() string) string {
 	if x.lists == nil {
-		return key, ""
+		return ""
 	}
 	token := kind + "\x00" + base
 	g := x.groups[token]
@@ -571,7 +584,7 @@ func (x *extraction) claim(keys *keySet, kind, base string, label func() string)
 		x.budget.used += int64(len(token) + len(g.label))
 	}
 	g.count++
-	return key, token
+	return token
 }
 
 // pathEntries returns the lists that can place the node being walked by

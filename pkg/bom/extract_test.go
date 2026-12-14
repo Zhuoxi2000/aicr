@@ -2088,6 +2088,32 @@ func TestExtractImageSitesWithListsFromYAML(t *testing.T) {
 			},
 		},
 		{
+			name: "images passed under one repeated flag or env name",
+			doc: `containers:
+  - name: m
+    image: example.com/m:1
+    args: ["--image=example.com/a:1", "--image=example.com/b:1", "--once=example.com/c:1"]
+    env:
+      - {name: HELPER, value: example.com/d:1}
+      - {name: CAPTURE, value: $(HELPER)}
+      - {name: HELPER, value: example.com/e:1}
+`,
+			wantSites: map[string]string{
+				"document:containers[m].image":           "example.com/m:1",
+				"document:containers[m].args[--image]":   "example.com/a:1",
+				"document:containers[m].args[--image]#2": "example.com/b:1",
+				"document:containers[m].args[--once]":    "example.com/c:1",
+				"document:containers[m].env[HELPER]":     "example.com/d:1",
+				"document:containers[m].env[HELPER]#2":   "example.com/e:1",
+			},
+			wantLists: map[string][]string{
+				"document:containers[m].args[--image]":   {"document:containers[m].args[--image]"},
+				"document:containers[m].args[--image]#2": {"document:containers[m].args[--image]"},
+				"document:containers[m].env[HELPER]":     {"document:containers[m].env[HELPER]"},
+				"document:containers[m].env[HELPER]#2":   {"document:containers[m].env[HELPER]"},
+			},
+		},
+		{
 			name: "embedded document under an element without a name",
 			doc: `items:
   - data: |

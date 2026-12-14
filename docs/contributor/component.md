@@ -773,10 +773,13 @@ charts:
   item has exactly one of a non-empty `pins` and `blockedBy`. One item
   covers one image, and its `pins` list every values path that renders
   that image. `blockedBy` is the https URL of the upstream issue, for an
-  image no chart value can pin. Each pin names one value that pins the
-  image, as a dot-separated path of map keys into the chart's values, in
-  exactly one form. A path cannot index a list or escape a dot, so
-  `workers[0].image` and `a\.b` are rejected:
+  image no chart value can pin. It also covers an image whose pin the
+  check below cannot verify because the chart places it by position, and
+  its URL is then the upstream issue asking the chart to name those
+  entries. Each pin names one value that pins the image, as a
+  dot-separated path of map keys into the chart's values, in exactly one
+  form. A path cannot index a list or escape a dot, so `workers[0].image`
+  and `a\.b` are rejected:
 
   ```yaml
   rendered:
@@ -827,15 +830,16 @@ charts:
   since it cannot tell their pins apart if the chart reorders the list.
   Position covers an element found by its index, and anything told apart
   only by the order it appears in: documents with one apiVersion, kind,
-  namespace and name, list elements with one name, and images found at one
-  site. Pin one, and give the others a `blockedBy` URL. The `reference`
-  form and the `digest` form with `clearTag` give no tag, the `tag` form
-  keeps the image's tag, and the `digest` form alone may do either. A
-  `blockedBy` item is not probed, so a list of only `blockedBy` items makes
-  no probe render. The failure names the component, chart version and
-  image, the value it was found at, and the path of a pin that fails. It
-  lists the first 20 values the probe render gets wrong and counts the
-  rest.
+  namespace and name, list elements with one name, images found at one
+  site, and images passed under one repeated flag or env name. Pin one,
+  and give the others a `blockedBy` URL for the upstream issue asking the
+  chart to name those entries. The `reference` form and the `digest` form
+  with `clearTag` give no tag, the `tag` form keeps the image's tag, and
+  the `digest` form alone may do either. A `blockedBy` item is not probed,
+  so a list of only `blockedBy` items makes no probe render. The failure
+  names the component, chart version and image, the value it was found at,
+  and the path of a pin that fails. It lists the first 20 values the probe
+  render gets wrong and counts the rest.
   `make bom-pinning-check` runs the BOM with `-skip-helm`, so it does not
   run this check, and neither does `make test`. The check covers the
   images the BOM lists. A reference with no tag, no digest and no registry
