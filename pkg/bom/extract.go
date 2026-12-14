@@ -211,32 +211,46 @@ func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
 // keys to the value, with a list element named by its name field when it has
 // one and by its index otherwise. A key with any character other than a
 // letter, digit, "_" or "-" is written quoted in brackets, and such a name, or
-// a name of digits only, as name= and the quoted name in brackets. A list
-// element that is an object with a kind and metadata, such as an item of a
-// List, is named as object= and its quoted identity, so no two paths share a
-// site. An image passed in an args or command element as --flag=image is
+// a name of digits only, as name= and the quoted name in brackets. Any other
+// list element that is an object with a kind and metadata is named as object=
+// and its quoted identity, so no two paths share a site. An item of a List
+// document is named as a document of its own. An image passed in an args or command element as --flag=image is
 // named by its flag, and any other such element by its index. One template
 // rendered with different values gives the same sites, so two renders can be
-// compared value by value. It returns ErrCodeInvalidRequest
-// when the sites and images it keeps exceed defaults.MaxImageSiteBytes.
+// compared value by value. It returns ErrCodeInvalidRequest when the sites
+// and images it keeps exceed defaults.MaxImageSiteBytes, or the nodes it walks
+// through YAML aliases exceed defaults.MaxImageSiteAliasVisits.
 func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
-	_, sites, err := extractImages(data, &siteBudget{limit: defaults.MaxImageSiteBytes})
+	_, sites, err := extractImages(data, newSiteBudget())
 	return sites, err
 }
 
-// siteBudget counts the bytes of the sites and images an extraction and the
-// extractions of its embedded documents keep, against limit.
+// siteBudget counts, for an extraction and the extractions of its embedded
+// documents, the bytes of the sites and images they keep against limit, and
+// the nodes they walk through a YAML alias against aliasLimit. aliasDepth is
+// the number of aliases the walk is inside.
 type siteBudget struct {
-	used, limit int64
+	used, limit                         int64
+	aliasVisits, aliasLimit, aliasDepth int64
 }
 
-// exceeded reports whether b has kept more than its limit. A nil b keeps
+// newSiteBudget returns a budget with the limits from defaults.
+func newSiteBudget() *siteBudget {
+	return &siteBudget{limit: defaults.MaxImageSiteBytes, aliasLimit: defaults.MaxImageSiteAliasVisits}
+}
+
+// exceeded reports whether b has gone past either limit. A nil b keeps
 // nothing.
 func (b *siteBudget) exceeded() bool {
-	return b != nil && b.used > b.limit
+	return b != nil && (b.used > b.limit || b.aliasVisits > b.aliasLimit)
 }
 
 func (b *siteBudget) err() error {
+	if b.aliasVisits > b.aliasLimit {
+		return errors.New(errors.ErrCodeInvalidRequest, fmt.Sprintf("walking image sites visits more than %d "+
+			"nodes through YAML aliases. An alias is walked at each place it is used, so nested aliases can "+
+			"expand a render far past its size", b.aliasLimit))
+	}
 	return errors.New(errors.ErrCodeInvalidRequest, fmt.Sprintf("image sites exceed %d bytes. A YAML alias is "+
 		"walked at each place it is used, so nested aliases can expand a render into more sites than it has bytes",
 		b.limit))
@@ -251,18 +265,25 @@ func extractImages(data []byte, budget *siteBudget) (ImageSet, map[string]string
 		containers: map[*yaml.Node]*containerFields{},
 		scanned:    map[*yaml.Node][]passedImage{},
 	}
-	var documents *keySet
 	if budget != nil {
 		x.budget = budget
 		x.sites = map[string]string{}
 		x.siteKeys = newKeySet()
-		documents = newKeySet()
+		x.documents = newKeySet()
 	}
 	err := EachYAMLDocument(data, func(node *yaml.Node) error {
 		x.kind = documentKind(node)
 		x.driverOff = x.kind == kindClusterPolicy && clusterPolicyDriverOff(node)
 		if x.sites != nil {
-			x.path = []string{documentSite(node, documents)}
+			var root *yaml.Node
+			if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
+				root = node.Content[0]
+			}
+			x.path = []string{objectSite(root, x.documents)}
+			x.listItems = nil
+			if strings.HasSuffix(mappingScalar(root, "kind"), "List") {
+				x.listItems = mappingValue(root, "items")
+			}
 		}
 		return walkForImages(node, "", x)
 	})
@@ -281,14 +302,11 @@ func extractImages(data []byte, budget *siteBudget) (ImageSet, map[string]string
 	return set, x.sites, nil
 }
 
-// documentSite returns the site of document doc, which is its apiVersion and
-// kind followed by its namespace and name, or "document" when it has none. A
-// count is appended when an earlier document took that site.
-func documentSite(doc *yaml.Node, taken *keySet) string {
-	var base string
-	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
-		base = objectIdentity(doc.Content[0])
-	}
+// objectSite returns the site of a document's root object, or of an item of
+// a List, which is its objectIdentity, or "document" when it has none. A count
+// is appended when an earlier object took that site.
+func objectSite(root *yaml.Node, taken *keySet) string {
+	base := objectIdentity(root)
 	if base == "" {
 		base = "document"
 	}
@@ -367,6 +385,8 @@ type extraction struct {
 	scanned    map[*yaml.Node][]passedImage
 	sites      map[string]string
 	siteKeys   *keySet
+	documents  *keySet
+	listItems  *yaml.Node
 	budget     *siteBudget
 	path       []string
 }
@@ -517,6 +537,9 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 	if n == nil {
 		return nil
 	}
+	if x.budget != nil && x.budget.aliasDepth > 0 {
+		x.budget.aliasVisits++
+	}
 	if x.budget.exceeded() {
 		return x.budget.err()
 	}
@@ -618,6 +641,10 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 	case yaml.AliasNode:
 		// Follow the anchor target so an `image:` value reached via *alias
 		// is still surveyed. Rare in K8s manifests but cheap to handle.
+		if x.budget != nil {
+			x.budget.aliasDepth++
+			defer func() { x.budget.aliasDepth-- }()
+		}
 		return walkForImages(n.Alias, parentKey, x)
 	case yaml.ScalarNode:
 		return walkEmbeddedYAMLScalar(n, x)
@@ -660,7 +687,9 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 }
 
 // walkSequence walks each element of list n, naming it in the path by
-// sequenceElement with a count appended to a key an earlier element took.
+// sequenceElement with a count appended to a key an earlier element took. An
+// item of a List document takes a site of its own, as a document does, so it
+// does not depend on the List or its place in the output.
 func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 	var keys *keySet
 	if x.sites != nil {
@@ -668,7 +697,12 @@ func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 	}
 	for i, c := range n.Content {
 		pop := func() {}
-		if x.sites != nil {
+		switch {
+		case x.sites != nil && n == x.listItems:
+			path := x.path
+			x.path = []string{objectSite(dealias(c), x.documents)}
+			pop = func() { x.path = path }
+		case x.sites != nil:
 			pop = x.push(keys.claim(sequenceElement(c, i)))
 		}
 		err := walkForImages(c, parentKey, x)
@@ -1137,7 +1171,9 @@ func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
 			out = append(out, passedImage{image: e.Value, field: keyEnv, name: e.Name, index: i, repeat: repeat})
 		}
 	}
-	x.scanned[n] = out
+	if x.sites != nil {
+		x.scanned[n] = out
+	}
 	return out
 }
 

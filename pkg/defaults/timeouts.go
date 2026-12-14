@@ -1217,6 +1217,13 @@ const (
 	// render before it exhausts memory.
 	MaxImageSiteBytes int64 = 64 * 1024 * 1024 // 64 MiB
 
+	// MaxImageSiteAliasVisits caps the nodes bom.ExtractImageSitesFromYAML
+	// walks through YAML aliases for one render. Nested aliases can expand a
+	// render without images far past its size, which MaxImageSiteBytes does
+	// not count. Without aliases the walk visits each node of the render
+	// once.
+	MaxImageSiteAliasVisits int64 = 1 << 22
+
 	// MaxClusterExportBytes caps each file tools/mirror-coverage reads, an
 	// `aicr mirror list` document or a `kubectl get pods -o json` export. A
 	// pod export runs about 14 KiB per pod, so 1 GiB holds roughly 75,000

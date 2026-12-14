@@ -1030,6 +1030,9 @@ func TestContainerValueImagesScansEachMappingOnce(t *testing.T) {
 	if got := containerValueImages(n, x); !reflect.DeepEqual(got, want) {
 		t.Fatalf("first containerValueImages() = %v, want %v", got, want)
 	}
+	if found, ok := x.scanned[n]; !ok || found != nil {
+		t.Errorf("scanned[n] = %v, %v, want a nil marker when x keeps no sites", found, ok)
+	}
 	if got := containerValueImages(n, x); got != nil {
 		t.Errorf("second containerValueImages() = %v, want nil", got)
 	}
@@ -1927,10 +1930,11 @@ func TestKeySetClaim(t *testing.T) {
 }
 
 // aliasBomb returns a document whose aliases nest depth levels deep, each
-// level using the one below ten times, so it expands to 10^depth images.
-func aliasBomb(depth int) string {
+// level using the one below ten times, so leaf, a flow mapping, expands to
+// 10^depth copies.
+func aliasBomb(depth int, leaf string) string {
 	var b strings.Builder
-	b.WriteString("l0: &l0 {image: example.com/a:1}\n")
+	b.WriteString("l0: &l0 " + leaf + "\n")
 	for i := 1; i <= depth; i++ {
 		fmt.Fprintf(&b, "l%d: &l%d [%s]\n", i, i, strings.TrimSuffix(strings.Repeat(fmt.Sprintf("*l%d, ", i-1), 10), ", "))
 	}
@@ -1938,22 +1942,26 @@ func aliasBomb(depth int) string {
 }
 
 func TestExtractImageSitesFromYAML_SiteBudget(t *testing.T) {
+	images := aliasBomb(4, "{image: example.com/a:1}")
 	embedded := "kind: ConfigMap\ndata:\n  doc: |\n" +
-		"    " + strings.ReplaceAll(strings.TrimSuffix(aliasBomb(4), "\n"), "\n", "\n    ") + "\n"
+		"    " + strings.ReplaceAll(strings.TrimSuffix(images, "\n"), "\n", "\n    ") + "\n"
 	tests := []struct {
-		name    string
-		doc     string
-		limit   int64
-		wantErr bool
+		name       string
+		doc        string
+		limit      int64
+		aliasLimit int64
+		wantErr    string
 	}{
-		{"within budget", aliasBomb(2), 1 << 20, false},
-		{"aliases past budget", aliasBomb(4), 1 << 16, true},
-		{"aliases past budget in an embedded document", embedded, 1 << 16, true},
+		{"within budget", aliasBomb(2, "{image: example.com/a:1}"), 1 << 20, 1 << 20, ""},
+		{"aliases past the byte budget", images, 1 << 16, 1 << 20, "image sites exceed"},
+		{"aliases past the byte budget in an embedded document", embedded, 1 << 16, 1 << 20, "image sites exceed"},
+		{"aliases without images past the visit budget", aliasBomb(6, "{a: b}"), 1 << 20, 1000, "visits more than 1000"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, sites, err := extractImages([]byte(tt.doc), &siteBudget{limit: tt.limit})
-			if !tt.wantErr {
+			budget := &siteBudget{limit: tt.limit, aliasLimit: tt.aliasLimit}
+			_, sites, err := extractImages([]byte(tt.doc), budget)
+			if tt.wantErr == "" {
 				if err != nil {
 					t.Fatalf("extractImages() error = %v", err)
 				}
@@ -1962,7 +1970,10 @@ func TestExtractImageSitesFromYAML_SiteBudget(t *testing.T) {
 				}
 				return
 			}
-			errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "image sites exceed")
+			errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, tt.wantErr)
+			if budget.aliasVisits > tt.aliasLimit+1 {
+				t.Errorf("visited %d nodes through aliases, want the walk to stop at %d", budget.aliasVisits, tt.aliasLimit+1)
+			}
 		})
 	}
 	set, err := ExtractImageSetFromYAML([]byte(embedded))
@@ -1978,7 +1989,8 @@ func TestExtractImageSitesFromYAML_SiteBudgetDuringEmbeddedMerge(t *testing.T) {
 	for i := range 50 {
 		fmt.Fprintf(&b, "    e%d: {image: example.com/a:1}\n", i)
 	}
-	budget := &siteBudget{limit: 20000}
+	budget := newSiteBudget()
+	budget.limit = 20000
 	_, _, err := extractImages([]byte(b.String()), budget)
 	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "image sites exceed")
 	if budget.used > budget.limit+5000 {
@@ -1986,7 +1998,7 @@ func TestExtractImageSitesFromYAML_SiteBudgetDuringEmbeddedMerge(t *testing.T) {
 	}
 }
 
-func TestExtractImageSitesFromYAML_ListItemsByIdentity(t *testing.T) {
+func TestExtractImageSitesFromYAML_ListItems(t *testing.T) {
 	item := func(apiVersion, image string) string {
 		return `  - apiVersion: ` + apiVersion + `
     kind: Deployment
@@ -1996,23 +2008,56 @@ func TestExtractImageSitesFromYAML_ListItemsByIdentity(t *testing.T) {
 	}
 	core := item("apps/v1", "example.com/a:1")
 	custom := item("example.com/v1", "example.com/b:1")
-	before, err := ExtractImageSitesFromYAML([]byte("apiVersion: v1\nkind: List\nitems:\n" + core + custom))
-	if err != nil {
-		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	tests := []struct {
+		name         string
+		doc, swapped string
+		want         map[string]string
+	}{
+		{
+			name:    "items of one List",
+			doc:     "apiVersion: v1\nkind: List\nitems:\n" + core + custom,
+			swapped: "apiVersion: v1\nkind: List\nitems:\n" + custom + core,
+			want: map[string]string{
+				"apps/v1 Deployment ns/web:spec.template.spec.containers[app].image":        "example.com/a:1",
+				"example.com/v1 Deployment ns/web:spec.template.spec.containers[app].image": "example.com/b:1",
+			},
+		},
+		{
+			name:    "two Lists without names",
+			doc:     "apiVersion: v1\nkind: List\nitems:\n" + core + "---\napiVersion: v1\nkind: List\nitems:\n" + custom,
+			swapped: "apiVersion: v1\nkind: List\nitems:\n" + custom + "---\napiVersion: v1\nkind: List\nitems:\n" + core,
+			want: map[string]string{
+				"apps/v1 Deployment ns/web:spec.template.spec.containers[app].image":        "example.com/a:1",
+				"example.com/v1 Deployment ns/web:spec.template.spec.containers[app].image": "example.com/b:1",
+			},
+		},
+		{
+			name:    "objects in a list of another object",
+			doc:     "apiVersion: example.com/v1\nkind: Bundle\nresources:\n" + core + custom,
+			swapped: "apiVersion: example.com/v1\nkind: Bundle\nresources:\n" + custom + core,
+			want: map[string]string{
+				`example.com/v1 Bundle:resources[object="apps/v1 Deployment ns/web"].spec.template.spec.containers[app].image`:        "example.com/a:1",
+				`example.com/v1 Bundle:resources[object="example.com/v1 Deployment ns/web"].spec.template.spec.containers[app].image`: "example.com/b:1",
+			},
+		},
 	}
-	want := map[string]string{
-		`v1 List:items[object="apps/v1 Deployment ns/web"].spec.template.spec.containers[app].image`:        "example.com/a:1",
-		`v1 List:items[object="example.com/v1 Deployment ns/web"].spec.template.spec.containers[app].image`: "example.com/b:1",
-	}
-	if !maps.Equal(before, want) {
-		t.Errorf("sites = %v, want %v", before, want)
-	}
-	after, err := ExtractImageSitesFromYAML([]byte("apiVersion: v1\nkind: List\nitems:\n" + custom + core))
-	if err != nil {
-		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
-	}
-	if !maps.Equal(before, after) {
-		t.Errorf("sites of swapped items = %v, want %v", after, before)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before, err := ExtractImageSitesFromYAML([]byte(tt.doc))
+			if err != nil {
+				t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+			}
+			if !maps.Equal(before, tt.want) {
+				t.Errorf("sites = %v, want %v", before, tt.want)
+			}
+			after, err := ExtractImageSitesFromYAML([]byte(tt.swapped))
+			if err != nil {
+				t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+			}
+			if !maps.Equal(before, after) {
+				t.Errorf("sites of swapped objects = %v, want %v", after, before)
+			}
+		})
 	}
 }
 
