@@ -1998,6 +1998,50 @@ func TestExtractImageSitesFromYAML_SiteBudgetDuringEmbeddedMerge(t *testing.T) {
 	}
 }
 
+func TestExtractImageSitesFromYAML_SiteBudgetDuringPassedImages(t *testing.T) {
+	var b strings.Builder
+	// An explicit key, since an implicit one is limited to 1024 characters.
+	b.WriteString("? " + strings.Repeat("k", 4096) + "\n:\n  image: example.com/manager:1\n  args:\n")
+	for i := range 200 {
+		fmt.Fprintf(&b, "    - example.com/a:%d\n", i)
+	}
+	budget := newSiteBudget()
+	budget.limit = 20000
+	_, _, err := extractImages([]byte(b.String()), budget)
+	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "image sites exceed")
+	if budget.used > budget.limit+5000 {
+		t.Errorf("kept %d bytes, want the walk to stop within one site of the %d byte limit", budget.used, budget.limit)
+	}
+}
+
+func TestExtractImageSitesFromYAML_IdentityThroughMergeKeys(t *testing.T) {
+	doc := func(apiVersion, image string) string {
+		return `<<: [{apiVersion: ` + apiVersion + `}, {kind: Deployment}]
+metadata: {<<: {name: web, namespace: ns}}
+spec: {template: {spec: {containers: [{name: app, image: ` + image + `}]}}}
+`
+	}
+	core, custom := doc("apps/v1", "example.com/a:1"), doc("example.com/v1", "example.com/b:1")
+	before, err := ExtractImageSitesFromYAML([]byte(core + "---\n" + custom))
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	want := map[string]string{
+		"apps/v1 Deployment ns/web:spec.template.spec.containers[app].image":        "example.com/a:1",
+		"example.com/v1 Deployment ns/web:spec.template.spec.containers[app].image": "example.com/b:1",
+	}
+	if !maps.Equal(before, want) {
+		t.Errorf("sites = %v, want %v", before, want)
+	}
+	after, err := ExtractImageSitesFromYAML([]byte(custom + "---\n" + core))
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	if !maps.Equal(before, after) {
+		t.Errorf("sites of swapped documents = %v, want %v", after, before)
+	}
+}
+
 func TestExtractImageSitesFromYAML_ListItems(t *testing.T) {
 	item := func(apiVersion, image string) string {
 		return `  - apiVersion: ` + apiVersion + `

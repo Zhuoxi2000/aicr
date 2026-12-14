@@ -80,12 +80,23 @@ func verifyRenderedPins(ctx context.Context, repoRoot string, c component, r hel
 	scope := fmt.Sprintf("component %q chart %s %s@%s", c.Name, c.Helm.DefaultRepository,
 		path.Base(c.effectiveChart()), c.Helm.DefaultVersion)
 
-	defaultSites, err := bom.ExtractImageSitesFromYAML(defaultRender)
+	// A list with no pins makes no probe render, so it needs only the image
+	// set, which has no site budget.
+	var defaultSites map[string]string
+	var images []string
+	if slices.ContainsFunc(entry.Rendered, func(item bom.RenderedImage) bool { return len(item.Pins) > 0 }) {
+		defaultSites, err = bom.ExtractImageSitesFromYAML(defaultRender)
+		images = slices.Collect(maps.Values(defaultSites))
+	} else {
+		var set bom.ImageSet
+		set, err = bom.ExtractImageSetFromYAML(defaultRender)
+		images = set.Images
+	}
 	if err != nil {
 		return errors.WrapWithContext(errors.ErrCodeInvalidRequest, scope+": read images of the default render", err,
 			map[string]any{componentContextKey: c.Name})
 	}
-	defaults := siteRefs(defaultSites)
+	defaults := imageRefs(images)
 	var problems []string
 	rendered := normalizedSet(defaults)
 	listed := sets.New[string]()
@@ -353,9 +364,9 @@ func parseRenderedRef(raw string) renderedRef {
 	return ref
 }
 
-// siteRefs returns the images of sites, each once, sorted as written.
-func siteRefs(sites map[string]string) []renderedRef {
-	images := sets.List(sets.New(slices.Collect(maps.Values(sites))...))
+// imageRefs returns images, each once, sorted as written.
+func imageRefs(images []string) []renderedRef {
+	images = sets.List(sets.New(images...))
 	refs := make([]renderedRef, 0, len(images))
 	for _, i := range images {
 		refs = append(refs, parseRenderedRef(i))

@@ -270,6 +270,7 @@ func extractImages(data []byte, budget *siteBudget) (ImageSet, map[string]string
 		x.sites = map[string]string{}
 		x.siteKeys = newKeySet()
 		x.documents = newKeySet()
+		x.members = map[memberKey]*yaml.Node{}
 	}
 	err := EachYAMLDocument(data, func(node *yaml.Node) error {
 		x.kind = documentKind(node)
@@ -279,10 +280,10 @@ func extractImages(data []byte, budget *siteBudget) (ImageSet, map[string]string
 			if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
 				root = node.Content[0]
 			}
-			x.path = []string{objectSite(root, x.documents)}
+			x.path = []string{x.objectSite(root)}
 			x.listItems = nil
-			if strings.HasSuffix(mappingScalar(root, "kind"), "List") {
-				x.listItems = mappingValue(root, "items")
+			if strings.HasSuffix(x.memberScalar(root, "kind"), "List") {
+				x.listItems = x.member(root, "items")
 			}
 		}
 		return walkForImages(node, "", x)
@@ -305,23 +306,81 @@ func extractImages(data []byte, budget *siteBudget) (ImageSet, map[string]string
 // objectSite returns the site of a document's root object, or of an item of
 // a List, which is its objectIdentity, or "document" when it has none. A count
 // is appended when an earlier object took that site.
-func objectSite(root *yaml.Node, taken *keySet) string {
-	base := objectIdentity(root)
+func (x *extraction) objectSite(root *yaml.Node) string {
+	base := x.objectIdentity(root)
 	if base == "" {
 		base = "document"
 	}
-	return taken.claim(base)
+	return x.documents.claim(base)
 }
 
 // objectIdentity returns the apiVersion and kind of object n followed by its
-// namespace and name, leaving out each one n does not set.
-func objectIdentity(n *yaml.Node) string {
-	metadata := mappingValue(n, "metadata")
+// namespace and name, leaving out each one n does not set. Each is read after
+// YAML merge keys apply, as Kubernetes reads it.
+func (x *extraction) objectIdentity(n *yaml.Node) string {
+	metadata := x.member(n, "metadata")
 	join := func(sep string, parts ...string) string {
 		return strings.Join(slices.DeleteFunc(parts, func(p string) bool { return p == "" }), sep)
 	}
-	return join(" ", join(" ", mappingScalar(n, "apiVersion"), mappingScalar(n, "kind")),
-		join("/", mappingScalar(metadata, "namespace"), mappingScalar(metadata, "name")))
+	return join(" ", join(" ", x.memberScalar(n, "apiVersion"), x.memberScalar(n, "kind")),
+		join("/", x.memberScalar(metadata, "namespace"), x.memberScalar(metadata, "name")))
+}
+
+// memberKey names one key of one mapping in extraction.members.
+type memberKey struct {
+	n   *yaml.Node
+	key string
+}
+
+// member returns the value node of key in mapping n after its YAML merge
+// keys apply, following aliases, or nil. A key in n wins over a merged one,
+// and an earlier merge target wins over a later one. x.members holds each
+// lookup already made, so each mapping and key is resolved once, and maps a
+// lookup still being resolved to nil, so a merge cycle ends.
+func (x *extraction) member(n *yaml.Node, key string) *yaml.Node {
+	if n == nil {
+		return nil
+	}
+	if n = dealias(n); n.Kind != yaml.MappingNode {
+		return nil
+	}
+	mk := memberKey{n, key}
+	if v, ok := x.members[mk]; ok {
+		return v
+	}
+	x.members[mk] = nil
+	var v *yaml.Node
+	var targets []*yaml.Node
+	for i := 0; i+1 < len(n.Content) && v == nil; i += 2 {
+		k, val := dealias(n.Content[i]), n.Content[i+1]
+		switch {
+		case k.ShortTag() == yamlMergeTag:
+			if t := dealias(val); t.Kind == yaml.SequenceNode {
+				targets = append(targets, t.Content...)
+			} else {
+				targets = append(targets, t)
+			}
+		case k.Value == key:
+			v = dealias(val)
+		}
+	}
+	for _, t := range targets {
+		if v != nil {
+			break
+		}
+		v = x.member(t, key)
+	}
+	x.members[mk] = v
+	return v
+}
+
+// memberScalar returns the trimmed scalar value of member key of mapping n,
+// or "".
+func (x *extraction) memberScalar(n *yaml.Node, key string) string {
+	if v := x.member(n, key); v != nil && v.Kind == yaml.ScalarNode && v.Tag != yamlNullTag {
+		return strings.TrimSpace(v.Value)
+	}
+	return ""
 }
 
 // keySet hands out keys that no earlier claim returned. next holds the count
@@ -386,6 +445,7 @@ type extraction struct {
 	sites      map[string]string
 	siteKeys   *keySet
 	documents  *keySet
+	members    map[memberKey]*yaml.Node
 	listItems  *yaml.Node
 	budget     *siteBudget
 	path       []string
@@ -399,15 +459,35 @@ func (x *extraction) add(img, leaf string) {
 	}
 }
 
-// addPassed records the images container mapping n passes to its process.
-func (x *extraction) addPassed(n *yaml.Node) {
+// visit counts a node the walk enters, when it is inside an alias, and returns
+// the budget's error once x is past its budget.
+func (x *extraction) visit() error {
+	if x.budget == nil {
+		return nil
+	}
+	if x.budget.aliasDepth > 0 {
+		x.budget.aliasVisits++
+	}
+	if x.budget.exceeded() {
+		return x.budget.err()
+	}
+	return nil
+}
+
+// addPassed records the images container mapping n passes to its process. It
+// returns the budget's error as soon as a site takes x past its budget.
+func (x *extraction) addPassed(n *yaml.Node) error {
 	for _, p := range containerValueImages(n, x) {
 		if x.sites == nil {
 			x.seen[p.image] = struct{}{}
 			continue
 		}
 		x.add(p.image, p.leaf())
+		if x.budget.exceeded() {
+			return x.budget.err()
+		}
 	}
+	return nil
 }
 
 // record maps site to img, with a count appended to a site already taken, so
@@ -537,11 +617,8 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 	if n == nil {
 		return nil
 	}
-	if x.budget != nil && x.budget.aliasDepth > 0 {
-		x.budget.aliasVisits++
-	}
-	if x.budget.exceeded() {
-		return x.budget.err()
+	if err := x.visit(); err != nil {
+		return err
 	}
 	switch n.Kind {
 	case yaml.MappingNode:
@@ -615,7 +692,9 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 				}
 			}
 		}
-		x.addPassed(n)
+		if err := x.addPassed(n); err != nil {
+			return err
+		}
 
 		// Second pass: recurse into every value to catch image references
 		// nested deeper in the document.
@@ -700,10 +779,10 @@ func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 		switch {
 		case x.sites != nil && n == x.listItems:
 			path := x.path
-			x.path = []string{objectSite(dealias(c), x.documents)}
+			x.path = []string{x.objectSite(c)}
 			pop = func() { x.path = path }
 		case x.sites != nil:
-			pop = x.push(keys.claim(sequenceElement(c, i)))
+			pop = x.push(keys.claim(x.sequenceElement(c, i)))
 		}
 		err := walkForImages(c, parentKey, x)
 		pop()
@@ -715,15 +794,14 @@ func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 }
 
 // sequenceElement returns the path key of element c at index i of a list. An
-// object with a kind and metadata, such as an item of a List, is keyed by
-// object= and its quoted identity. Any other element is keyed by its name
-// field when it has one, and otherwise by its index.
-func sequenceElement(c *yaml.Node, i int) string {
-	c = dealias(c)
-	if mappingScalar(c, "kind") != "" && mappingValue(c, "metadata") != nil {
-		return "[object=" + strconv.Quote(objectIdentity(c)) + "]"
+// object with a kind and metadata is keyed by object= and its quoted identity.
+// Any other element is keyed by its name field when it has one, and otherwise
+// by its index. Each field is read after YAML merge keys apply.
+func (x *extraction) sequenceElement(c *yaml.Node, i int) string {
+	if x.memberScalar(c, "kind") != "" && x.member(c, "metadata") != nil {
+		return "[object=" + strconv.Quote(x.objectIdentity(c)) + "]"
 	}
-	return elementKey(mappingScalar(c, "name"), i)
+	return elementKey(x.memberScalar(c, "name"), i)
 }
 
 // elementKey returns the path key of a list element named name at index i,
