@@ -827,7 +827,8 @@ charts:
   image's tag, and the `digest` form alone may do either. A `blockedBy`
   item is not probed, so a list of only `blockedBy` items makes no probe
   render. The failure names the component, chart version and image, the
-  value it was found at, and the path of a pin that fails.
+  value it was found at, and the path of a pin that fails. It lists the
+  first 20 values the probe render gets wrong and counts the rest.
   `make bom-pinning-check` runs the BOM with `-skip-helm`, so it does not
   run this check, and neither does `make test`. The check covers the
   images the BOM lists. A reference with no tag, no digest and no registry

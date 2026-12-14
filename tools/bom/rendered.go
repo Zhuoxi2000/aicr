@@ -132,6 +132,10 @@ func verifyRenderedPins(ctx context.Context, repoRoot string, c component, r hel
 		map[string]any{componentContextKey: c.Name})
 }
 
+// maxProbeProblems caps the problems probeProblems reports one by one, so a
+// chart that changes many values the same way still reports a bounded error.
+const maxProbeProblems = 20
+
 // probePin is one pin of a probed item, with the digest the check writes
 // through it.
 type probePin struct {
@@ -148,7 +152,9 @@ type probePin struct {
 // does not give, for each pin whose digest lands on no site, for each site
 // that held a pinned image and carries none of its pins' digests, and for each
 // other site whose image changed. Sites compare by normalized reference, so
-// a respelling of the same image is no change. A render that fails is a problem, except one that
+// a respelling of the same image is no change. It reports the first
+// maxProbeProblems of these, counts the rest, and names the pins once. A
+// render that fails is a problem, except one that
 // times out or is canceled, whose error it returns.
 func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Renderer,
 	probed []bom.RenderedImage, defaultSites map[string]string) ([]string, error) {
@@ -186,6 +192,15 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 	}
 
 	var problems []string
+	omitted := 0
+	report := func(format string, args ...any) {
+		if len(problems) == maxProbeProblems {
+			omitted++
+			return
+		}
+		problems = append(problems, fmt.Sprintf(format, args...))
+	}
+	namePins := false
 	landed := make([]bool, len(pins))
 	keys := sets.List(sets.KeySet(defaultSites).Union(sets.KeySet(sites)))
 	for _, site := range keys {
@@ -197,44 +212,52 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 			landed[i] = true
 			switch {
 			case !inDefault:
-				problems = append(problems, fmt.Sprintf("%s: writing probe digest %s renders %s at %s, which shows "+
+				report("%s: writing probe digest %s renders %s at %s, which shows "+
 					"no image in the default render. Point the pin at the value that renders this image, and check "+
-					"that the chart does not name the object from its image reference", all[i], p.digest, after, site))
+					"that the chart does not name the object from its image reference", all[i], p.digest, after, site)
 			case was.normalized != p.want.normalized:
-				problems = append(problems, fmt.Sprintf("%s: writing probe digest %s renders %s at %s, which held "+
+				report("%s: writing probe digest %s renders %s at %s, which held "+
 					"image %q in the default render. The path sets that image, so point the pin at a value only "+
-					"its own image reads", all[i], p.digest, after, site, before))
+					"its own image reads", all[i], p.digest, after, site, before)
 			case now.name != p.want.name || !tagFits(p.pin, p.want.tag, now.tag):
-				problems = append(problems, fmt.Sprintf("%s: writing probe digest %s renders %s at %s, a reference "+
+				report("%s: writing probe digest %s renders %s at %s, a reference "+
 					"the form does not give. Check the pin's form, and that a clearTag path is the value the chart "+
-					"reads for the tag", all[i], p.digest, after, site))
+					"reads for the tag", all[i], p.digest, after, site)
 			}
 			continue
 		}
 		same := inProbe && now.normalized == was.normalized
 		switch {
 		case inDefault && pinned.Has(was.normalized) && same:
-			problems = append(problems, fmt.Sprintf("image %q at %s still renders %q after writing a probe digest "+
-				"through each of its pins. Add a pin for the value that renders it there", before, site, after))
+			report("image %q at %s still renders %q after writing a probe digest "+
+				"through each of its pins. Add a pin for the value that renders it there", before, site, after)
 		case inDefault && pinned.Has(was.normalized):
-			problems = append(problems, fmt.Sprintf("image %q at %s renders %s after writing a probe digest through "+
-				"each of its pins, not one of their digests. Check the path and form of each pin: %s", before, site,
-				shown(after, inProbe), allPins))
+			report("image %q at %s renders %s after writing a probe digest through "+
+				"each of its pins, not one of their digests. Check the path and form of each pin", before, site,
+				shown(after, inProbe))
+			namePins = true
 		case inDefault && !same:
-			problems = append(problems, fmt.Sprintf("image %q at %s, which no pin writes, renders %s after writing "+
-				"the probe digests. One of these pins also sets it: %s", before, site, shown(after, inProbe),
-				allPins))
+			report("image %q at %s, which no pin writes, renders %s after writing "+
+				"the probe digests. One of the pins also sets it", before, site, shown(after, inProbe))
+			namePins = true
 		case !inDefault:
-			problems = append(problems, fmt.Sprintf("writing the probe digests renders image %q at %s, which shows "+
-				"no image in the default render. Check the path and form of each pin: %s", after, site, allPins))
+			report("writing the probe digests renders image %q at %s, which shows "+
+				"no image in the default render. Check the path and form of each pin", after, site)
+			namePins = true
 		}
 	}
 	for i, p := range pins {
 		if !landed[i] {
-			problems = append(problems, fmt.Sprintf("%s: writing probe digest %s does not render the image at that "+
+			report("%s: writing probe digest %s does not render the image at that "+
 				"digest. Point the pin at a value the chart reads for this image, in the form that value takes",
-				all[i], p.digest))
+				all[i], p.digest)
 		}
+	}
+	if omitted > 0 {
+		problems = append(problems, fmt.Sprintf("%d more problems like these", omitted))
+	}
+	if namePins {
+		problems = append(problems, "the pins written: "+allPins)
 	}
 	return problems, nil
 }

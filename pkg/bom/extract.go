@@ -211,11 +211,13 @@ func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
 // keys to the value, with a list element named by its name field when it has
 // one and by its index otherwise. A key with any character other than a
 // letter, digit, "_" or "-" is written quoted in brackets, and such a name, or
-// a name of digits only, as name= and the quoted name in brackets, so no two
-// paths share a site. An image passed in an args or command element as
-// --flag=image is named by its flag, and any other such element by its index.
-// One template rendered with different values gives the same sites, so two
-// renders can be compared value by value. It returns ErrCodeInvalidRequest
+// a name of digits only, as name= and the quoted name in brackets. A list
+// element that is an object with a kind and metadata, such as an item of a
+// List, is named as object= and its quoted identity, so no two paths share a
+// site. An image passed in an args or command element as --flag=image is
+// named by its flag, and any other such element by its index. One template
+// rendered with different values gives the same sites, so two renders can be
+// compared value by value. It returns ErrCodeInvalidRequest
 // when the sites and images it keeps exceed defaults.MaxImageSiteBytes.
 func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
 	_, sites, err := extractImages(data, &siteBudget{limit: defaults.MaxImageSiteBytes})
@@ -283,20 +285,25 @@ func extractImages(data []byte, budget *siteBudget) (ImageSet, map[string]string
 // kind followed by its namespace and name, or "document" when it has none. A
 // count is appended when an earlier document took that site.
 func documentSite(doc *yaml.Node, taken *keySet) string {
-	var root, metadata *yaml.Node
+	var base string
 	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
-		root = doc.Content[0]
-		metadata = mappingValue(root, "metadata")
+		base = objectIdentity(doc.Content[0])
 	}
-	join := func(sep string, parts ...string) string {
-		return strings.Join(slices.DeleteFunc(parts, func(p string) bool { return p == "" }), sep)
-	}
-	base := join(" ", join(" ", mappingScalar(root, "apiVersion"), mappingScalar(root, "kind")),
-		join("/", mappingScalar(metadata, "namespace"), mappingScalar(metadata, "name")))
 	if base == "" {
 		base = "document"
 	}
 	return taken.claim(base)
+}
+
+// objectIdentity returns the apiVersion and kind of object n followed by its
+// namespace and name, leaving out each one n does not set.
+func objectIdentity(n *yaml.Node) string {
+	metadata := mappingValue(n, "metadata")
+	join := func(sep string, parts ...string) string {
+		return strings.Join(slices.DeleteFunc(parts, func(p string) bool { return p == "" }), sep)
+	}
+	return join(" ", join(" ", mappingScalar(n, "apiVersion"), mappingScalar(n, "kind")),
+		join("/", mappingScalar(metadata, "namespace"), mappingScalar(metadata, "name")))
 }
 
 // keySet hands out keys that no earlier claim returned. next holds the count
@@ -637,8 +644,14 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 	for _, img := range set.Images {
 		x.seen[img] = struct{}{}
 	}
-	for _, site := range slices.Sorted(maps.Keys(sites)) {
-		x.record(x.site("")+"|"+site, sites[site])
+	if x.sites != nil {
+		prefix := x.site("") + "|"
+		for _, site := range slices.Sorted(maps.Keys(sites)) {
+			x.record(prefix+site, sites[site])
+			if x.budget.exceeded() {
+				return x.budget.err()
+			}
+		}
 	}
 	for _, d := range set.Drivers {
 		x.addDriver(d)
@@ -667,10 +680,16 @@ func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 	return nil
 }
 
-// sequenceElement returns the path key of element c at index i of a list,
-// which is its name field when it has one, and otherwise its index.
+// sequenceElement returns the path key of element c at index i of a list. An
+// object with a kind and metadata, such as an item of a List, is keyed by
+// object= and its quoted identity. Any other element is keyed by its name
+// field when it has one, and otherwise by its index.
 func sequenceElement(c *yaml.Node, i int) string {
-	return elementKey(mappingScalar(dealias(c), "name"), i)
+	c = dealias(c)
+	if mappingScalar(c, "kind") != "" && mappingValue(c, "metadata") != nil {
+		return "[object=" + strconv.Quote(objectIdentity(c)) + "]"
+	}
+	return elementKey(mappingScalar(c, "name"), i)
 }
 
 // elementKey returns the path key of a list element named name at index i,

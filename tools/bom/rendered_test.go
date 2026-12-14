@@ -251,6 +251,12 @@ func TestVerifyRenderedPins(t *testing.T) {
 	appProbe1 := probeDigest("example.com/op/app:1.0.0", 1)
 	app2Item := `{image: "example.com/op/app2:1.0.0", pins: [{reference: app2.image}]}`
 	appValues := map[string]any{"app": map[string]any{"image": "example.com/op/app@" + appProbe}}
+	manyImages, manyItems := make([]string, 0, 25), make([]string, 0, 25)
+	for i := range 25 {
+		name := fmt.Sprintf("n%02d", i)
+		manyImages = append(manyImages, name)
+		manyItems = append(manyItems, `{image: "example.com/op/`+name+`:1.0.0", blockedBy: "https://example.com/1"}`)
+	}
 	app2Values := map[string]any{"app2": map[string]any{"image": "example.com/op/app2@" + app2Probe}}
 	tests := []struct {
 		name       string
@@ -531,8 +537,19 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     []string{"agent", "helper"},
 			wantRender: 1,
 			wantMsgs: []string{`image "example.com/op/helper:1.0.0" at apps/v1 Deployment:spec.template.spec.containers[helper].image, ` +
-				`which no pin writes, renders "example.com/op/helper:" after writing the probe digests. One of these ` +
-				`pins also sets it: image "example.com/op/agent:1.0.0" with pin digest agent.digest and clearTag agent.tag`},
+				`which no pin writes, renders "example.com/op/helper:" after writing the probe digests. One of the ` +
+				`pins also sets it`,
+				`the pins written: image "example.com/op/agent:1.0.0" with pin digest agent.digest and clearTag agent.tag`},
+		},
+		{
+			name:       "many changed values reported up to the cap, with the pins named once",
+			file:       renderedFixture(append([]string{appItem}, manyItems...)...),
+			images:     append([]string{"app"}, manyImages...),
+			probeOut:   "apiVersion: apps/v1\nkind: Deployment\nspec: {}\n",
+			wantRender: 1,
+			wantMsgs: []string{"which no pin writes, renders no image after writing the probe digests",
+				"7 more problems like these"},
+			wantOnce: "the pins written: ",
 		},
 		{
 			name: "probe digest lands on a value of another image",

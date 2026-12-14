@@ -1971,6 +1971,51 @@ func TestExtractImageSitesFromYAML_SiteBudget(t *testing.T) {
 	}
 }
 
+func TestExtractImageSitesFromYAML_SiteBudgetDuringEmbeddedMerge(t *testing.T) {
+	var b strings.Builder
+	// An explicit key, since an implicit one is limited to 1024 characters.
+	b.WriteString("kind: ConfigMap\ndata:\n  ? " + strings.Repeat("k", 4096) + "\n  : |\n")
+	for i := range 50 {
+		fmt.Fprintf(&b, "    e%d: {image: example.com/a:1}\n", i)
+	}
+	budget := &siteBudget{limit: 20000}
+	_, _, err := extractImages([]byte(b.String()), budget)
+	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "image sites exceed")
+	if budget.used > budget.limit+5000 {
+		t.Errorf("kept %d bytes, want the merge to stop within one site of the %d byte limit", budget.used, budget.limit)
+	}
+}
+
+func TestExtractImageSitesFromYAML_ListItemsByIdentity(t *testing.T) {
+	item := func(apiVersion, image string) string {
+		return `  - apiVersion: ` + apiVersion + `
+    kind: Deployment
+    metadata: {name: web, namespace: ns}
+    spec: {template: {spec: {containers: [{name: app, image: ` + image + `}]}}}
+`
+	}
+	core := item("apps/v1", "example.com/a:1")
+	custom := item("example.com/v1", "example.com/b:1")
+	before, err := ExtractImageSitesFromYAML([]byte("apiVersion: v1\nkind: List\nitems:\n" + core + custom))
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	want := map[string]string{
+		`v1 List:items[object="apps/v1 Deployment ns/web"].spec.template.spec.containers[app].image`:        "example.com/a:1",
+		`v1 List:items[object="example.com/v1 Deployment ns/web"].spec.template.spec.containers[app].image`: "example.com/b:1",
+	}
+	if !maps.Equal(before, want) {
+		t.Errorf("sites = %v, want %v", before, want)
+	}
+	after, err := ExtractImageSitesFromYAML([]byte("apiVersion: v1\nkind: List\nitems:\n" + custom + core))
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	if !maps.Equal(before, after) {
+		t.Errorf("sites of swapped items = %v, want %v", after, before)
+	}
+}
+
 func TestExtractImageSitesFromYAML_ManyRepeats(t *testing.T) {
 	const n = 2000
 	var b strings.Builder
