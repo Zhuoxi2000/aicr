@@ -491,6 +491,25 @@ func (x *extraction) add(img, leaf string) {
 	}
 }
 
+// addMappings records the image each structured descriptor in mappings
+// names, at the key of the same index in keys. It returns a descriptor's
+// error, or the budget's error as soon as a site takes x past its budget.
+func (x *extraction) addMappings(mappings, keys []*yaml.Node) error {
+	for i, m := range mappings {
+		mapped, err := imageReferenceFromMapping(m)
+		if err != nil {
+			return err
+		}
+		if isLikelyImage(mapped) {
+			x.add(mapped, pathKey(keys[i].Value))
+			if x.budget.exceeded() {
+				return x.budget.err()
+			}
+		}
+	}
+	return nil
+}
+
 // visit counts a node the walk enters, when it is inside an alias, and returns
 // the budget's error once x is past its budget.
 func (x *extraction) visit() error {
@@ -801,14 +820,8 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 				shaScalar, shaNode = strings.TrimSpace(target.Value), target
 			}
 		}
-		for i, imgMapping := range imgMappings {
-			mapped, err := imageReferenceFromMapping(imgMapping)
-			if err != nil {
-				return err
-			}
-			if isLikelyImage(mapped) {
-				x.add(mapped, pathKey(imgMappingKeys[i].Value))
-			}
+		if err := x.addMappings(imgMappings, imgMappingKeys); err != nil {
+			return err
 		}
 		if imgScalar != "" {
 			digestField, digest, digestNode := "containerSHA", shaScalar, shaNode
@@ -914,8 +927,10 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 
 // walkSequence walks each element of list n, naming it in the path by
 // sequenceElement with a count appended to a key an earlier element took. An
-// item of a List document takes a site of its own, as a document does, so it
-// does not depend on the List or its place in the output.
+// item of a List document that is an object takes a site of its own, as a
+// document does, so it does not depend on the List or its place in the
+// output. Any other item, such as a record in a custom resource whose kind
+// ends in List, is named as any list element is.
 func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 	var keys *keySet
 	var list string
@@ -928,7 +943,7 @@ func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 	for i, c := range n.Content {
 		pop := func() {}
 		switch {
-		case x.sites != nil && n == x.listItems:
+		case x.sites != nil && n == x.listItems && x.isObject(c):
 			path, groups := x.path, x.pathGroups
 			site, group := x.objectSite(c)
 			x.path, x.pathGroups = []string{site}, []string{group}
@@ -951,10 +966,16 @@ func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 // Any other element is keyed by its name field when it has one, and otherwise
 // by its index. Each field is read after YAML merge keys apply.
 func (x *extraction) sequenceElement(c *yaml.Node, i int) string {
-	if x.memberScalar(c, "kind") != "" && x.member(c, "metadata") != nil {
+	if x.isObject(c) {
 		return "[object=" + strconv.Quote(x.objectIdentity(c)) + "]"
 	}
 	return elementKey(x.memberScalar(c, "name"), i)
+}
+
+// isObject reports whether list element c is a Kubernetes object, with a
+// kind and metadata after YAML merge keys apply.
+func (x *extraction) isObject(c *yaml.Node) bool {
+	return x.memberScalar(c, "kind") != "" && x.member(c, "metadata") != nil
 }
 
 // elementKey returns the path key of a list element named name at index i,
@@ -1353,25 +1374,18 @@ func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
 	if f.image.Decode(&image) != nil || image == "" {
 		return nil
 	}
-	var args, command []string
-	var env []envEntry
-	for _, d := range []struct {
-		node *yaml.Node
-		out  any
-	}{{f.args, &args}, {f.command, &command}, {f.env, &env}} {
-		if d.node != nil {
-			// A type error, such as a non-scalar args element, leaves out
-			// holding every element that did decode.
-			_ = d.node.Decode(d.out)
-		}
-	}
+	args, argsAt := decodeElements[string](f.args)
+	command, commandAt := decodeElements[string](f.command)
+	env, envAt := decodeElements[envEntry](f.env)
 	var out []passedImage
 	for _, field := range []struct {
 		name   string
 		values []string
-	}{{keyArgs, args}, {keyCommand, command}} {
+		at     []int
+	}{{keyArgs, args, argsAt}, {keyCommand, command, commandAt}} {
 		flags := map[string]int{}
-		for i, v := range field.values {
+		for j, v := range field.values {
+			i := field.at[j]
 			var flag string
 			repeat := 0
 			if strings.HasPrefix(v, "-") {
@@ -1392,20 +1406,43 @@ func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
 	}
 	names := map[string]int{}
 	shadowed := envShadowed(env)
-	for i, e := range env {
-		if shadowed[i] {
+	for j, e := range env {
+		if shadowed[j] {
 			continue
 		}
 		repeat := names[e.Name]
 		names[e.Name]++
 		if isPassedImage(e.Value) {
-			out = append(out, passedImage{image: e.Value, field: keyEnv, name: e.Name, index: i, repeat: repeat})
+			out = append(out, passedImage{image: e.Value, field: keyEnv, name: e.Name, index: envAt[j], repeat: repeat})
 		}
 	}
 	if x.sites != nil {
 		x.scanned[n] = out
 	}
 	return out
+}
+
+// decodeElements decodes each element of sequence n into a T and returns the
+// values with their indexes in n. An element that does not decode, such as a
+// mapping in a list of strings, is skipped, so the elements after it keep
+// their own indexes. A nil n or one that is not a sequence decodes to none.
+func decodeElements[T any](n *yaml.Node) ([]T, []int) {
+	if n == nil {
+		return nil, nil
+	}
+	if n = dealias(n); n.Kind != yaml.SequenceNode {
+		return nil, nil
+	}
+	values := make([]T, 0, len(n.Content))
+	at := make([]int, 0, len(n.Content))
+	for i, c := range n.Content {
+		var v T
+		if c.Decode(&v) == nil {
+			values = append(values, v)
+			at = append(at, i)
+		}
+	}
+	return values, at
 }
 
 // envEntry is the part of a container env entry containerValueImages reads.

@@ -2114,6 +2114,38 @@ func TestExtractImageSitesWithListsFromYAML(t *testing.T) {
 			},
 		},
 		{
+			name: "records of a custom resource whose kind ends in List",
+			doc: `apiVersion: example.com/v1
+kind: ImageAllowList
+items:
+  - {name: a, image: example.com/a:1}
+  - {name: b, image: example.com/b:1}
+`,
+			wantSites: map[string]string{
+				"example.com/v1 ImageAllowList:items[a].image": "example.com/a:1",
+				"example.com/v1 ImageAllowList:items[b].image": "example.com/b:1",
+			},
+			wantLists: map[string][]string{},
+		},
+		{
+			name: "args and env elements after one that does not decode",
+			doc: `containers:
+  - name: m
+    image: example.com/m:1
+    args: [{mode: fast}, example.com/h:1]
+    env: [junk, {value: example.com/e:1}]
+`,
+			wantSites: map[string]string{
+				"document:containers[m].image":   "example.com/m:1",
+				"document:containers[m].args[1]": "example.com/h:1",
+				"document:containers[m].env[1]":  "example.com/e:1",
+			},
+			wantLists: map[string][]string{
+				"document:containers[m].args[1]": {"document:containers[m].args"},
+				"document:containers[m].env[1]":  {"document:containers[m].env"},
+			},
+		},
+		{
 			name: "embedded document under an element without a name",
 			doc: `items:
   - data: |
@@ -2149,6 +2181,25 @@ func TestExtractImageSitesFromYAML_SiteBudgetDuringPassedImages(t *testing.T) {
 	b.WriteString("? " + strings.Repeat("k", 4096) + "\n:\n  image: example.com/manager:1\n  args:\n")
 	for i := range 200 {
 		fmt.Fprintf(&b, "    - example.com/a:%d\n", i)
+	}
+	budget := newSiteBudget()
+	budget.limit = 20000
+	_, sites, _, err := extractImages([]byte(b.String()), budget, false)
+	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "image sites exceed")
+	if sites != nil {
+		t.Errorf("sites = %d entries, want nil with the error", len(sites))
+	}
+	if budget.used > budget.limit+5000 {
+		t.Errorf("kept %d bytes, want the walk to stop within one site of the %d byte limit", budget.used, budget.limit)
+	}
+}
+
+func TestExtractImageSitesFromYAML_SiteBudgetDuringDescriptors(t *testing.T) {
+	var b strings.Builder
+	// An explicit key, since an implicit one is limited to 1024 characters.
+	b.WriteString("? " + strings.Repeat("k", 4096) + "\n:\n")
+	for i := range 200 {
+		fmt.Fprintf(&b, "  image: {repository: example.com/a, tag: \"%d\"}\n", i)
 	}
 	budget := newSiteBudget()
 	budget.limit = 20000
