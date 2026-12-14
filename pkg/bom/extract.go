@@ -201,7 +201,7 @@ type ImageSet struct {
 // driver pod, so a ClusterPolicy with spec.driver.enabled=false marks them
 // Disabled.
 func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
-	set, _, err := extractImages(data, nil)
+	set, _, _, err := extractImages(data, nil, false)
 	return set, err
 }
 
@@ -214,15 +214,26 @@ func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
 // a name of digits only, as name= and the quoted name in brackets. Any other
 // list element that is an object with a kind and metadata is named as object=
 // and its quoted identity, so no two paths share a site. An item of a List
-// document is named as a document of its own. An image passed in an args or command element as --flag=image is
-// named by its flag, and any other such element by its index. One template
-// rendered with different values gives the same sites, so two renders can be
-// compared value by value. It returns ErrCodeInvalidRequest when the sites
-// and images it keeps exceed defaults.MaxImageSiteBytes, or the nodes it walks
-// through YAML aliases exceed defaults.MaxImageSiteAliasVisits.
+// document is named as a document of its own. An image passed in an args or
+// command element as --flag=image is named by its flag, and any other such
+// element by its index. One template rendered with different values gives
+// the same sites, so two renders can be compared value by value. It returns
+// ErrCodeInvalidRequest when the sites and images it keeps exceed
+// defaults.MaxImageSiteBytes, or the nodes it walks through YAML aliases
+// exceed defaults.MaxImageSiteAliasVisits.
 func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
-	_, sites, err := extractImages(data, newSiteBudget())
+	_, sites, _, err := extractImages(data, newSiteBudget(), false)
 	return sites, err
+}
+
+// ExtractImageSitesWithListsFromYAML returns what ExtractImageSitesFromYAML
+// returns, and for each site that a list names an element of by index, the
+// site of each such list, outermost first. A list element without a name and
+// an args or command element without a flag are named by index. The lists
+// count toward the same budget as the sites.
+func ExtractImageSitesWithListsFromYAML(data []byte) (map[string]string, map[string][]string, error) {
+	_, sites, lists, err := extractImages(data, newSiteBudget(), true)
+	return sites, lists, err
 }
 
 // siteBudget counts, for an extraction and the extractions of its embedded
@@ -257,8 +268,12 @@ func (b *siteBudget) err() error {
 }
 
 // extractImages walks data for ExtractImageSetFromYAML and, when budget is
-// set, also returns the site of each image, keeping them within budget.
-func extractImages(data []byte, budget *siteBudget) (ImageSet, map[string]string, error) {
+// set, also returns the site of each image, keeping them within budget. When
+// withLists is also set, it returns the lists that name each site's elements
+// by index, as ExtractImageSitesWithListsFromYAML does.
+func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, map[string]string,
+	map[string][]string, error) {
+
 	data = stripHelmTemplates(data)
 	x := &extraction{
 		seen:       map[string]struct{}{},
@@ -271,6 +286,9 @@ func extractImages(data []byte, budget *siteBudget) (ImageSet, map[string]string
 		x.siteKeys = newKeySet()
 		x.documents = newKeySet()
 		x.members = map[memberKey]*yaml.Node{}
+		if withLists {
+			x.lists = map[string][]string{}
+		}
 	}
 	err := EachYAMLDocument(data, func(node *yaml.Node) error {
 		x.kind = documentKind(node)
@@ -292,7 +310,7 @@ func extractImages(data []byte, budget *siteBudget) (ImageSet, map[string]string
 		err = budget.err()
 	}
 	if err != nil {
-		return ImageSet{}, nil, err
+		return ImageSet{}, nil, nil, err
 	}
 	set := ImageSet{Images: make([]string, 0, len(x.seen)), Drivers: x.drivers}
 	for img := range x.seen {
@@ -300,7 +318,7 @@ func extractImages(data []byte, budget *siteBudget) (ImageSet, map[string]string
 	}
 	sort.Strings(set.Images)
 	slices.SortStableFunc(set.Drivers, func(a, b DriverImage) int { return strings.Compare(a.Ref, b.Ref) })
-	return set, x.sites, nil
+	return set, x.sites, x.lists, nil
 }
 
 // objectSite returns the site of a document's root object, or of an item of
@@ -443,6 +461,7 @@ type extraction struct {
 	containers map[*yaml.Node]*containerFields
 	scanned    map[*yaml.Node][]passedImage
 	sites      map[string]string
+	lists      map[string][]string
 	siteKeys   *keySet
 	documents  *keySet
 	members    map[memberKey]*yaml.Node
@@ -455,7 +474,7 @@ type extraction struct {
 func (x *extraction) add(img, leaf string) {
 	x.seen[img] = struct{}{}
 	if x.sites != nil {
-		x.record(x.site(leaf), img)
+		x.record(x.site(leaf), img, x.pathLists())
 	}
 }
 
@@ -482,7 +501,12 @@ func (x *extraction) addPassed(n *yaml.Node) error {
 			x.seen[p.image] = struct{}{}
 			continue
 		}
-		x.add(p.image, p.leaf())
+		x.seen[p.image] = struct{}{}
+		lists := x.pathLists()
+		if x.lists != nil && p.name == "" {
+			lists = append(lists, x.site(p.field))
+		}
+		x.record(x.site(p.leaf()), p.image, lists)
 		if x.budget.exceeded() {
 			return x.budget.err()
 		}
@@ -492,17 +516,53 @@ func (x *extraction) addPassed(n *yaml.Node) error {
 
 // record maps site to img, with a count appended to a site already taken, so
 // no image replaces another.
-func (x *extraction) record(site, img string) {
+func (x *extraction) record(site, img string, lists []string) {
 	key := x.siteKeys.claim(site)
 	x.sites[key] = img
 	x.budget.used += int64(len(key) + len(img))
+	if x.lists != nil && len(lists) > 0 {
+		x.lists[key] = lists
+		for _, l := range lists {
+			x.budget.used += int64(len(l))
+		}
+	}
+}
+
+// pathLists returns the site of each list x.path names an element of by
+// index, outermost first, or nil when x keeps no lists.
+func (x *extraction) pathLists() []string {
+	if x.lists == nil {
+		return nil
+	}
+	var lists []string
+	for k := 1; k < len(x.path); k++ {
+		if isIndexKey(x.path[k]) {
+			lists = append(lists, siteOf(x.path[:k], ""))
+		}
+	}
+	return lists
+}
+
+// isIndexKey reports whether path key k names a list element by its index,
+// which elementKey writes as the index alone in brackets. No other key takes
+// that form.
+func isIndexKey(k string) bool {
+	digits, ok := strings.CutPrefix(k, "[")
+	digits, ok2 := strings.CutSuffix(digits, "]")
+	return ok && ok2 && digits != "" && !strings.ContainsFunc(digits, func(r rune) bool { return r < '0' || r > '9' })
 }
 
 // site returns the site of leaf below the node being walked, or of that node
 // when leaf is empty. A list element joins its key without a dot.
 func (x *extraction) site(leaf string) string {
+	return siteOf(x.path, leaf)
+}
+
+// siteOf returns the site of leaf under path, whose first key is the
+// document's site.
+func siteOf(path []string, leaf string) string {
 	var b strings.Builder
-	b.WriteString(x.path[0])
+	b.WriteString(path[0])
 	b.WriteString(":")
 	join := func(p string, first bool) {
 		if !first && !strings.HasPrefix(p, "[") {
@@ -510,11 +570,11 @@ func (x *extraction) site(leaf string) string {
 		}
 		b.WriteString(p)
 	}
-	for i, p := range x.path[1:] {
+	for i, p := range path[1:] {
 		join(p, i == 0)
 	}
 	if leaf != "" {
-		join(leaf, len(x.path) == 1)
+		join(leaf, len(path) == 1)
 	}
 	return b.String()
 }
@@ -740,7 +800,7 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 	if !strings.Contains(n.Value, "\n") {
 		return nil
 	}
-	set, sites, err := extractImages([]byte(n.Value), x.budget)
+	set, sites, lists, err := extractImages([]byte(n.Value), x.budget, x.lists != nil)
 	if err != nil {
 		if IsInvalidStructuredImageDescriptor(err) || x.budget.exceeded() {
 			return err
@@ -752,8 +812,13 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 	}
 	if x.sites != nil {
 		prefix := x.site("") + "|"
+		outer := x.pathLists()
 		for _, site := range slices.Sorted(maps.Keys(sites)) {
-			x.record(prefix+site, sites[site])
+			siteLists := slices.Clone(outer)
+			for _, l := range lists[site] {
+				siteLists = append(siteLists, prefix+l)
+			}
+			x.record(prefix+site, sites[site], siteLists)
 			if x.budget.exceeded() {
 				return x.budget.err()
 			}

@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"maps"
 	"path"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -84,9 +83,10 @@ func verifyRenderedPins(ctx context.Context, repoRoot string, c component, r hel
 	// A list with no pins makes no probe render, so it needs only the image
 	// set, which has no site budget.
 	var defaultSites map[string]string
+	var defaultLists map[string][]string
 	var images []string
 	if slices.ContainsFunc(entry.Rendered, func(item bom.RenderedImage) bool { return len(item.Pins) > 0 }) {
-		defaultSites, err = bom.ExtractImageSitesFromYAML(defaultRender)
+		defaultSites, defaultLists, err = bom.ExtractImageSitesWithListsFromYAML(defaultRender)
 		images = slices.Collect(maps.Values(defaultSites))
 	} else {
 		var set bom.ImageSet
@@ -129,7 +129,7 @@ func verifyRenderedPins(ctx context.Context, repoRoot string, c component, r hel
 		}
 	}
 	if len(probed) > 0 {
-		probe, probeErr := probeProblems(ctx, repoRoot, c, r, probed, defaultSites)
+		probe, probeErr := probeProblems(ctx, repoRoot, c, r, probed, defaultSites, defaultLists)
 		if probeErr != nil {
 			return probeErr
 		}
@@ -159,18 +159,18 @@ type probePin struct {
 
 // probeProblems renders c with each pin of probed writing its own probe
 // digest, and compares that render with defaultSites site by site. It returns
-// a problem for each site that carries a probe digest but held another image,
-// or none, in the default render, or shows it with a reference the pin's form
-// does not give, for each two pinned images ambiguousPins cannot tell apart,
-// for each pin whose digest lands on no site, for each site
-// that held a pinned image and carries none of its pins' digests, and for each
-// other site whose image changed. Sites compare by normalized reference, so
-// a respelling of the same image is no change. It reports the first
-// maxProbeProblems of these, counts the rest, and names the pins once. A
-// render that fails is a problem, except one that
-// times out or is canceled, whose error it returns.
+// a problem for each list in which ambiguousPins finds pinned images placed by
+// index in defaultLists, for each site that carries a probe digest but held
+// another image, or none, in the default render, or shows it with a reference
+// the pin's form does not give, for each pin whose digest lands on no site,
+// for each site that held a pinned image and carries none of its pins'
+// digests, and for each other site whose image changed. Sites compare by
+// normalized reference, so a respelling of the same image is no change. It
+// reports the first maxProbeProblems of these, counts the rest, and names the
+// pins once. A render that fails is a problem, except one that times out or
+// is canceled, whose error it returns.
 func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Renderer,
-	probed []bom.RenderedImage, defaultSites map[string]string) ([]string, error) {
+	probed []bom.RenderedImage, defaultSites map[string]string, defaultLists map[string][]string) ([]string, error) {
 
 	values, pins := probeValues(probed)
 	all := make([]string, 0, len(pins))
@@ -204,15 +204,16 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 			"each pin: %s", err, allPins)}, nil
 	}
 
-	problems := ambiguousPins(pins, defaultSites)
+	var problems []string
 	omitted := 0
 	report := func(format string, args ...any) {
-		if len(problems) >= maxProbeProblems {
+		if len(problems) == maxProbeProblems {
 			omitted++
 			return
 		}
 		problems = append(problems, fmt.Sprintf(format, args...))
 	}
+	ambiguousPins(pins, defaultSites, defaultLists, report)
 	namePins := false
 	landed := make([]bool, len(pins))
 	keys := sets.List(sets.KeySet(defaultSites).Union(sets.KeySet(sites)))
@@ -275,48 +276,49 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 	return problems, nil
 }
 
-// indexedElement matches a list element a site names by its index.
-var indexedElement = regexp.MustCompile(`\[[0-9]+\]`)
+// ambiguousPins reports, through report, each list in which the default
+// render places two or more pinned images by index, whatever their
+// repositories. lists holds, for each site, the lists that place it by index,
+// outermost first. Each set of images is reported once, at the outermost list
+// that holds two or more of them. If such a list changes order, an image can
+// move to another element while each index still shows the image it held, so
+// the probe cannot tell whether each pin reaches its own image.
+func ambiguousPins(pins []probePin, defaultSites map[string]string, lists map[string][]string,
+	report func(format string, args ...any)) {
 
-// ambiguousPins returns a problem for each repository with two or more pinned
-// images that the default render places in one list by index. If the list
-// changes order and each pin reaches another of them, every probe digest
-// still lands at an index that held its own image, so the probe cannot tell
-// their pins apart.
-func ambiguousPins(pins []probePin, defaultSites map[string]string) []string {
-	pinned := map[string]string{}
+	pinned := sets.New[string]()
 	for _, p := range pins {
-		pinned[p.want.normalized] = p.want.name
+		pinned.Insert(p.want.normalized)
 	}
-	lists := map[string]sets.Set[string]{}
+	inList := map[string]sets.Set[string]{}
+	var pinnedSites []string
 	for site, image := range defaultSites {
-		ref := parseRenderedRef(image)
-		if _, ok := pinned[ref.normalized]; !ok {
+		normalized := parseRenderedRef(image).normalized
+		if !pinned.Has(normalized) || len(lists[site]) == 0 {
 			continue
 		}
-		for _, loc := range indexedElement.FindAllStringIndex(site, -1) {
-			list := site[:loc[0]]
-			if lists[list] == nil {
-				lists[list] = sets.New[string]()
+		pinnedSites = append(pinnedSites, site)
+		for _, l := range lists[site] {
+			if inList[l] == nil {
+				inList[l] = sets.New[string]()
 			}
-			lists[list].Insert(ref.normalized)
+			inList[l].Insert(normalized)
 		}
 	}
-	problems := sets.New[string]()
-	for list, images := range lists {
-		byName := map[string][]string{}
-		for _, img := range sets.List(images) {
-			byName[pinned[img]] = append(byName[pinned[img]], img)
-		}
-		for _, same := range byName {
-			if len(same) > 1 {
-				problems.Insert(fmt.Sprintf("pinned images %s share a repository and are found by index in %s, so "+
-					"the probe cannot tell whether each pin reaches its own image. Pin one of them, and give the "+
-					"others a blockedBy URL", strings.Join(quoteAll(same), " and "), list))
+	outermost := sets.New[string]()
+	for _, site := range pinnedSites {
+		for _, l := range lists[site] {
+			if inList[l].Len() > 1 {
+				outermost.Insert(l)
+				break
 			}
 		}
 	}
-	return sets.List(problems)
+	for _, l := range sets.List(outermost) {
+		report("pinned images %s are found by index in %s, so the probe cannot tell whether each pin reaches "+
+			"its own image if the chart reorders that list. Pin one of them, and give the others a blockedBy URL",
+			strings.Join(quoteAll(sets.List(inList[l])), " and "), l)
+	}
 }
 
 // quoteAll returns each of s quoted.

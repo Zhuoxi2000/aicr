@@ -34,6 +34,8 @@
 //     node OS (and architecture) the operator appends.
 //   - ExtractImageSitesFromYAML keys each image other than a driver by the
 //     site it is found at, so two renders can be compared value by value.
+//     ExtractImageSitesWithListsFromYAML also returns the lists that name
+//     each site's elements by index.
 //   - ParseImageRef splits a container image string into registry, repository,
 //     tag, and digest components.
 //   - ParseDeclaredImages reads a component's images.yaml, the images its

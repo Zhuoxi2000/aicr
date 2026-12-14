@@ -258,6 +258,17 @@ func TestVerifyRenderedPins(t *testing.T) {
 	appProbe1 := probeDigest("example.com/op/app:1.0.0", 1)
 	app2Item := `{image: "example.com/op/app2:1.0.0", pins: [{reference: app2.image}]}`
 	appValues := map[string]any{"app": map[string]any{"image": "example.com/op/app@" + appProbe}}
+	indexedItems := make([]string, 0, 42)
+	var indexedDocs string
+	for i := range 21 {
+		indexedDocs += fmt.Sprintf("---\napiVersion: v1\nkind: Pod\nmetadata: {name: p%02d}\nspec:\n  containers:\n"+
+			"    - image: example.com/e%02da:1\n    - image: example.com/e%02db:1\n", i, i, i)
+		for _, half := range []string{"a", "b"} {
+			name := fmt.Sprintf("e%02d%s", i, half)
+			indexedItems = append(indexedItems, `{image: "example.com/`+name+`:1", pins: [{reference: `+name+`.image}]}`)
+		}
+	}
+	indexedDocs = strings.TrimPrefix(indexedDocs, "---\n")
 	manyImages, manyItems := make([]string, 0, 25), make([]string, 0, 25)
 	for i := range 25 {
 		name := fmt.Sprintf("n%02d", i)
@@ -458,8 +469,24 @@ func TestVerifyRenderedPins(t *testing.T) {
 			images:     []string{"twin1", "twin2"},
 			unnamed:    true,
 			wantRender: 1,
-			wantMsgs: []string{`pinned images "example.com/op/twin:1" and "example.com/op/twin:2" share a repository ` +
-				`and are found by index in apps/v1 Deployment:spec.template.spec.containers, so the probe cannot tell`},
+			wantMsgs: []string{`pinned images "example.com/op/twin:1" and "example.com/op/twin:2" are found by index in ` +
+				`apps/v1 Deployment:spec.template.spec.containers, so the probe cannot tell`},
+		},
+		{
+			name:       "two pinned images of different repositories found by index",
+			file:       renderedFixture(appItem, sidecarItem),
+			images:     []string{"app", "sidecar"},
+			unnamed:    true,
+			wantRender: 1,
+			wantMsgs: []string{`pinned images "example.com/op/app:1.0.0" and "example.com/op/sidecar:1.0.0" are found by ` +
+				`index in apps/v1 Deployment:spec.template.spec.containers, so the probe cannot tell`},
+		},
+		{
+			name:       "more lists with pinned images found by index than the cap",
+			file:       renderedFixture(indexedItems...),
+			extra:      indexedDocs,
+			wantRender: 1,
+			wantMsgs:   []string{"are found by index in v1 Pod p00:spec.containers", "85 more problems like these"},
 		},
 		{
 			name: "one pinned and one blockedBy image of one repository found by index",
@@ -758,6 +785,23 @@ charts:
 				}
 			}
 		})
+	}
+}
+
+func TestAmbiguousPinsReportsOutermostList(t *testing.T) {
+	a, b := "example.com/a:1", "example.com/b:1"
+	pins := []probePin{{want: parseRenderedRef(a)}, {want: parseRenderedRef(b)}}
+	sites := map[string]string{"d:outer[0].inner[0].image": a, "d:outer[0].inner[1].image": b}
+	lists := map[string][]string{
+		"d:outer[0].inner[0].image": {"d:outer", "d:outer[0].inner"},
+		"d:outer[0].inner[1].image": {"d:outer", "d:outer[0].inner"},
+	}
+	var got []string
+	ambiguousPins(pins, sites, lists, func(format string, args ...any) {
+		got = append(got, fmt.Sprintf(format, args...))
+	})
+	if len(got) != 1 || !strings.Contains(got[0], "found by index in d:outer, so") {
+		t.Errorf("problems = %q, want one naming d:outer", got)
 	}
 }
 

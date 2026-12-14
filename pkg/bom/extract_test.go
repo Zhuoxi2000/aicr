@@ -1960,7 +1960,7 @@ func TestExtractImageSitesFromYAML_SiteBudget(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			budget := &siteBudget{limit: tt.limit, aliasLimit: tt.aliasLimit}
-			_, sites, err := extractImages([]byte(tt.doc), budget)
+			_, sites, _, err := extractImages([]byte(tt.doc), budget, false)
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Fatalf("extractImages() error = %v", err)
@@ -1991,10 +1991,92 @@ func TestExtractImageSitesFromYAML_SiteBudgetDuringEmbeddedMerge(t *testing.T) {
 	}
 	budget := newSiteBudget()
 	budget.limit = 20000
-	_, _, err := extractImages([]byte(b.String()), budget)
+	_, sites, _, err := extractImages([]byte(b.String()), budget, false)
 	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "image sites exceed")
+	if sites != nil {
+		t.Errorf("sites = %d entries, want nil with the error", len(sites))
+	}
 	if budget.used > budget.limit+5000 {
 		t.Errorf("kept %d bytes, want the merge to stop within one site of the %d byte limit", budget.used, budget.limit)
+	}
+}
+
+func TestExtractImageSitesWithListsFromYAML(t *testing.T) {
+	tests := []struct {
+		name      string
+		doc       string
+		wantSites map[string]string
+		wantLists map[string][]string
+	}{
+		{
+			name: "elements without names",
+			doc:  "containers:\n  - image: example.com/a:1\n  - image: example.com/b:1\n",
+			wantSites: map[string]string{
+				"document:containers[0].image": "example.com/a:1",
+				"document:containers[1].image": "example.com/b:1",
+			},
+			wantLists: map[string][]string{
+				"document:containers[0].image": {"document:containers"},
+				"document:containers[1].image": {"document:containers"},
+			},
+		},
+		{
+			name:      "mapping key written like an index",
+			doc:       "\"images[0]\":\n  image: example.com/a:1\n",
+			wantSites: map[string]string{`document:["images[0]"].image`: "example.com/a:1"},
+			wantLists: map[string][]string{},
+		},
+		{
+			name:      "nested lists outermost first",
+			doc:       "outer:\n  - inner:\n      - image: example.com/a:1\n",
+			wantSites: map[string]string{"document:outer[0].inner[0].image": "example.com/a:1"},
+			wantLists: map[string][]string{
+				"document:outer[0].inner[0].image": {"document:outer", "document:outer[0].inner"},
+			},
+		},
+		{
+			name: "args by index and by flag",
+			doc: `containers:
+  - name: manager
+    image: example.com/manager:1
+    args: ["--verbose", "example.com/h:1", "--g-image=example.com/g:1"]
+`,
+			wantSites: map[string]string{
+				"document:containers[manager].image":           "example.com/manager:1",
+				"document:containers[manager].args[1]":         "example.com/h:1",
+				"document:containers[manager].args[--g-image]": "example.com/g:1",
+			},
+			wantLists: map[string][]string{
+				"document:containers[manager].args[1]": {"document:containers[manager].args"},
+			},
+		},
+		{
+			name: "embedded document under an element without a name",
+			doc: `items:
+  - data: |
+      kind: Inner
+      list:
+        - image: example.com/e:1
+`,
+			wantSites: map[string]string{"document:items[0].data|Inner:list[0].image": "example.com/e:1"},
+			wantLists: map[string][]string{
+				"document:items[0].data|Inner:list[0].image": {"document:items", "document:items[0].data|Inner:list"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sites, lists, err := ExtractImageSitesWithListsFromYAML([]byte(tt.doc))
+			if err != nil {
+				t.Fatalf("ExtractImageSitesWithListsFromYAML() error = %v", err)
+			}
+			if !maps.Equal(sites, tt.wantSites) {
+				t.Errorf("sites = %v, want %v", sites, tt.wantSites)
+			}
+			if !maps.EqualFunc(lists, tt.wantLists, slices.Equal) {
+				t.Errorf("lists = %v, want %v", lists, tt.wantLists)
+			}
+		})
 	}
 }
 
@@ -2007,8 +2089,11 @@ func TestExtractImageSitesFromYAML_SiteBudgetDuringPassedImages(t *testing.T) {
 	}
 	budget := newSiteBudget()
 	budget.limit = 20000
-	_, _, err := extractImages([]byte(b.String()), budget)
+	_, sites, _, err := extractImages([]byte(b.String()), budget, false)
 	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "image sites exceed")
+	if sites != nil {
+		t.Errorf("sites = %d entries, want nil with the error", len(sites))
+	}
 	if budget.used > budget.limit+5000 {
 		t.Errorf("kept %d bytes, want the walk to stop within one site of the %d byte limit", budget.used, budget.limit)
 	}
