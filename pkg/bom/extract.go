@@ -229,10 +229,11 @@ func extractImages(data []byte, withSites bool) (ImageSet, map[string]string, er
 		containers: map[*yaml.Node]*containerFields{},
 		scanned:    map[*yaml.Node][]passedImage{},
 	}
-	var documents map[string]bool
+	var documents *keySet
 	if withSites {
 		x.sites = map[string]string{}
-		documents = map[string]bool{}
+		x.siteKeys = newKeySet()
+		documents = newKeySet()
 	}
 	err := EachYAMLDocument(data, func(node *yaml.Node) error {
 		x.kind = documentKind(node)
@@ -256,9 +257,8 @@ func extractImages(data []byte, withSites bool) (ImageSet, map[string]string, er
 
 // documentSite returns the site of document doc, which is its apiVersion and
 // kind followed by its namespace and name, or "document" when it has none. A
-// count is appended when an earlier document in taken has that site, and the
-// result is added to taken.
-func documentSite(doc *yaml.Node, taken map[string]bool) string {
+// count is appended when an earlier document took that site.
+func documentSite(doc *yaml.Node, taken *keySet) string {
 	var root, metadata *yaml.Node
 	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
 		root = doc.Content[0]
@@ -272,18 +272,31 @@ func documentSite(doc *yaml.Node, taken map[string]bool) string {
 	if base == "" {
 		base = "document"
 	}
-	site := unusedKey(base, func(k string) bool { return taken[k] })
-	taken[site] = true
-	return site
+	return taken.claim(base)
 }
 
-// unusedKey returns base, or base with the lowest count from 2 appended that
-// used does not report.
-func unusedKey(base string, used func(string) bool) string {
+// keySet hands out keys that no earlier claim returned. next holds the count
+// each base resumes from, so claiming one base n times takes time linear in n.
+type keySet struct {
+	taken map[string]bool
+	next  map[string]int
+}
+
+func newKeySet() *keySet {
+	return &keySet{taken: map[string]bool{}, next: map[string]int{}}
+}
+
+// claim returns base, or base with the lowest count from 2 appended that is
+// not taken, and takes it.
+func (s *keySet) claim(base string) string {
 	key := base
-	for n := 2; used(key); n++ {
+	n := max(s.next[base], 2)
+	for s.taken[key] {
 		key = base + "#" + strconv.Itoa(n)
+		n++
 	}
+	s.next[base] = n
+	s.taken[key] = true
 	return key
 }
 
@@ -322,6 +335,7 @@ type extraction struct {
 	containers map[*yaml.Node]*containerFields
 	scanned    map[*yaml.Node][]passedImage
 	sites      map[string]string
+	siteKeys   *keySet
 	path       []string
 }
 
@@ -347,7 +361,7 @@ func (x *extraction) addPassed(n *yaml.Node) {
 // record maps site to img, with a count appended to a site already taken, so
 // no image replaces another.
 func (x *extraction) record(site, img string) {
-	x.sites[unusedKey(site, func(k string) bool { _, ok := x.sites[k]; return ok })] = img
+	x.sites[x.siteKeys.claim(site)] = img
 }
 
 // site returns the site of leaf below the node being walked, or of that node
@@ -605,16 +619,14 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 // walkSequence walks each element of list n, naming it in the path by
 // sequenceElement with a count appended to a key an earlier element took.
 func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
-	var keys map[string]bool
+	var keys *keySet
 	if x.sites != nil {
-		keys = map[string]bool{}
+		keys = newKeySet()
 	}
 	for i, c := range n.Content {
 		pop := func() {}
 		if x.sites != nil {
-			key := unusedKey(sequenceElement(c, i), func(k string) bool { return keys[k] })
-			keys[key] = true
-			pop = x.push(key)
+			pop = x.push(keys.claim(sequenceElement(c, i)))
 		}
 		err := walkForImages(c, parentKey, x)
 		pop()
@@ -986,7 +998,8 @@ func hasRegistryFirstSegment(v string) bool {
 // passedImage is an image a container passes to its process, with the field it
 // is found in and the name or index of its element there. The name is the env
 // entry's name or the flag before the "=" of an args or command element.
-// repeat counts the earlier elements of the field with the same name.
+// repeat counts the earlier elements of the field with the same name, apart
+// from env entries a later entry always replaces before anything reads them.
 type passedImage struct {
 	image, field, name string
 	index, repeat      int
@@ -1064,10 +1077,14 @@ func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
 		}
 	}
 	names := map[string]int{}
+	shadowed := envShadowed(env)
 	for i, e := range env {
+		if shadowed[i] {
+			continue
+		}
 		repeat := names[e.Name]
 		names[e.Name]++
-		if isPassedImage(e.Value) && !envShadowed(env, i) {
+		if isPassedImage(e.Value) {
 			out = append(out, passedImage{image: e.Value, field: keyEnv, name: e.Name, index: i, repeat: repeat})
 		}
 	}
@@ -1081,28 +1098,29 @@ type envEntry struct {
 	ValueFrom   *yaml.Node `yaml:"valueFrom"`
 }
 
-// envShadowed reports whether a later entry of env always replaces the value
-// of env[i] before anything can read it. That takes a later literal value for
-// the same name, with no entry from env[i+1] through that one reading
-// $(name) as kubelet expands it, where $$ is an escaped $. A later valueFrom
-// does not shadow, since one that resolves to nothing leaves the earlier value
-// in place.
-func envShadowed(env []envEntry, i int) bool {
-	read := false
-	readsName := func(name string) string {
-		read = read || name == env[i].Name
-		return ""
-	}
-	for _, e := range env[i+1:] {
-		expansion.Expand(e.Value, readsName)
-		if read {
-			return false
+// envShadowed reports, for each entry of env, whether a later entry always
+// replaces its value before anything can read it. That takes a later literal
+// value for the same name, with no entry from the next one through that one
+// reading $(name) as kubelet expands it, where $$ is an escaped $. A later
+// valueFrom does not shadow, since one that resolves to nothing leaves the
+// earlier value in place.
+func envShadowed(env []envEntry) []bool {
+	shadowed := make([]bool, len(env))
+	// replaced holds, for each name, whether the entries after the current
+	// one replace it before they read it.
+	replaced := map[string]bool{}
+	for i := len(env) - 1; i >= 0; i-- {
+		e := env[i]
+		shadowed[i] = replaced[e.Name]
+		if e.ValueFrom == nil {
+			replaced[e.Name] = true
 		}
-		if e.Name == env[i].Name && e.ValueFrom == nil {
-			return true
-		}
+		expansion.Expand(e.Value, func(name string) string {
+			replaced[name] = false
+			return ""
+		})
 	}
-	return false
+	return shadowed
 }
 
 // containerFields holds the value nodes of the members containerValueImages

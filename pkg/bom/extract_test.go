@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1909,6 +1910,41 @@ spec:
 	}
 }
 
+func TestKeySetClaim(t *testing.T) {
+	s := newKeySet()
+	bases := []string{"a", "a#3", "a", "a", "a", "b"}
+	got := make([]string, 0, len(bases))
+	for _, base := range bases {
+		got = append(got, s.claim(base))
+	}
+	want := []string{"a", "a#3", "a#2", "a#4", "a#5", "b"}
+	if !slices.Equal(got, want) {
+		t.Errorf("claims = %v, want %v", got, want)
+	}
+	if s.next["a"] != 6 {
+		t.Errorf("next count of a = %d, want 6, so a later claim does not search from 2", s.next["a"])
+	}
+}
+
+func TestExtractImageSitesFromYAML_ManyRepeats(t *testing.T) {
+	const n = 2000
+	var b strings.Builder
+	b.WriteString("containers:\n")
+	for i := range n {
+		fmt.Fprintf(&b, "  - name: same\n    image: example.com/app:%d\n", i)
+	}
+	sites, err := ExtractImageSitesFromYAML([]byte(b.String()))
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	if len(sites) != n {
+		t.Fatalf("got %d sites, want %d", len(sites), n)
+	}
+	if got := sites["document:containers[same]#"+strconv.Itoa(n)+".image"]; got != "example.com/app:"+strconv.Itoa(n-1) {
+		t.Errorf("last site = %q, want example.com/app:%d", got, n-1)
+	}
+}
+
 func TestExtractImageSitesFromYAML_ReorderedFlagsSameSites(t *testing.T) {
 	render := func(args ...string) []byte {
 		return []byte(`containers:
@@ -2091,13 +2127,31 @@ list:
 			},
 		},
 		{
-			name: "repeated env names counted over the whole list",
+			name: "repeated env name replaced before any read is not counted",
 			doc: `containers:
   - name: manager
     image: example.com/manager:1
     env:
       - name: HELPER
         value: disabled
+      - name: HELPER
+        value: example.com/helper:1
+`,
+			want: map[string]string{
+				"document:containers[manager].image":       "example.com/manager:1",
+				"document:containers[manager].env[HELPER]": "example.com/helper:1",
+			},
+		},
+		{
+			name: "repeated env name read before it is replaced is counted",
+			doc: `containers:
+  - name: manager
+    image: example.com/manager:1
+    env:
+      - name: HELPER
+        value: disabled
+      - name: CAPTURE
+        value: $(HELPER)
       - name: HELPER
         value: example.com/helper:1
 `,
