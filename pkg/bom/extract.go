@@ -227,9 +227,13 @@ func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
 }
 
 // ExtractImageSitesWithListsFromYAML returns what ExtractImageSitesFromYAML
-// returns, and for each site that a list names an element of by index, the
-// site of each such list, outermost first. A list element without a name and
-// an args or command element without a flag are named by index. The lists
+// returns, and for each site placed by position, the lists that place it,
+// outermost first. A list element without a name and an args or command
+// element without a flag are placed by index, under the site of their list.
+// Objects that share an identity, list elements that share a name, and
+// images that share a site are told apart only by an occurrence count, so
+// each of them is placed by position, the first included, under the shared
+// identity, the list path with the shared name, or the shared site. The lists
 // count toward the same budget as the sites.
 func ExtractImageSitesWithListsFromYAML(data []byte) (map[string]string, map[string][]string, error) {
 	_, sites, lists, err := extractImages(data, newSiteBudget(), true)
@@ -288,6 +292,8 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 		x.members = map[memberKey]*yaml.Node{}
 		if withLists {
 			x.lists = map[string][]string{}
+			x.pending = map[string][]listEntry{}
+			x.groups = map[string]*claimGroup{}
 		}
 	}
 	err := EachYAMLDocument(data, func(node *yaml.Node) error {
@@ -298,7 +304,8 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 			if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
 				root = node.Content[0]
 			}
-			x.path = []string{x.objectSite(root)}
+			site, group := x.objectSite(root)
+			x.path, x.pathGroups = []string{site}, []string{group}
 			x.listItems = nil
 			if strings.HasSuffix(x.memberScalar(root, "kind"), "List") {
 				x.listItems = x.member(root, "items")
@@ -312,6 +319,7 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 	if err != nil {
 		return ImageSet{}, nil, nil, err
 	}
+	x.resolveLists()
 	set := ImageSet{Images: make([]string, 0, len(x.seen)), Drivers: x.drivers}
 	for img := range x.seen {
 		set.Images = append(set.Images, img)
@@ -323,13 +331,14 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 
 // objectSite returns the site of a document's root object, or of an item of
 // a List, which is its objectIdentity, or "document" when it has none. A count
-// is appended when an earlier object took that site.
-func (x *extraction) objectSite(root *yaml.Node) string {
+// is appended when an earlier object took that site. It also returns the
+// token of the group of objects that share that identity.
+func (x *extraction) objectSite(root *yaml.Node) (string, string) {
 	base := x.objectIdentity(root)
 	if base == "" {
 		base = "document"
 	}
-	return x.documents.claim(base)
+	return x.claim(x.documents, "documents", base, func() string { return "documents " + strconv.Quote(base) })
 }
 
 // objectIdentity returns the apiVersion and kind of object n followed by its
@@ -462,19 +471,22 @@ type extraction struct {
 	scanned    map[*yaml.Node][]passedImage
 	sites      map[string]string
 	lists      map[string][]string
+	pending    map[string][]listEntry
+	groups     map[string]*claimGroup
 	siteKeys   *keySet
 	documents  *keySet
 	members    map[memberKey]*yaml.Node
 	listItems  *yaml.Node
 	budget     *siteBudget
 	path       []string
+	pathGroups []string
 }
 
 // add records img, found at leaf below the node being walked.
 func (x *extraction) add(img, leaf string) {
 	x.seen[img] = struct{}{}
 	if x.sites != nil {
-		x.record(x.site(leaf), img, x.pathLists())
+		x.record(x.site(leaf), img, x.pathEntries())
 	}
 }
 
@@ -502,11 +514,11 @@ func (x *extraction) addPassed(n *yaml.Node) error {
 			continue
 		}
 		x.seen[p.image] = struct{}{}
-		lists := x.pathLists()
+		entries := x.pathEntries()
 		if x.lists != nil && p.name == "" {
-			lists = append(lists, x.site(p.field))
+			entries = append(entries, listEntry{list: x.site(p.field)})
 		}
-		x.record(x.site(p.leaf()), p.image, lists)
+		x.record(x.site(p.leaf()), p.image, entries)
 		if x.budget.exceeded() {
 			return x.budget.err()
 		}
@@ -516,31 +528,88 @@ func (x *extraction) addPassed(n *yaml.Node) error {
 
 // record maps site to img, with a count appended to a site already taken, so
 // no image replaces another.
-func (x *extraction) record(site, img string, lists []string) {
-	key := x.siteKeys.claim(site)
+func (x *extraction) record(site, img string, entries []listEntry) {
+	key, group := x.claim(x.siteKeys, "sites", site, func() string { return site })
 	x.sites[key] = img
 	x.budget.used += int64(len(key) + len(img))
-	if x.lists != nil && len(lists) > 0 {
-		x.lists[key] = lists
-		for _, l := range lists {
-			x.budget.used += int64(len(l))
+	if x.lists != nil {
+		x.pending[key] = append(entries, listEntry{group: group})
+		for _, e := range entries {
+			x.budget.used += int64(len(e.list))
 		}
 	}
 }
 
-// pathLists returns the site of each list x.path names an element of by
-// index, outermost first, or nil when x keeps no lists.
-func (x *extraction) pathLists() []string {
+// listEntry is one list that can place a site by position. list is the site
+// of a list that names an element of the site's path by index. group is the
+// token of a key claimed by occurrence, which places the site by position
+// only when it is claimed more than once.
+type listEntry struct {
+	list, group string
+}
+
+// claimGroup counts the claims of one base key, written as label.
+type claimGroup struct {
+	label string
+	count int
+}
+
+// claim claims base from keys and, when x keeps lists, counts the claim in
+// the group of kind and base, whose label is made by label the first time.
+// It returns the key and the group's token, which is empty when x keeps no
+// lists.
+func (x *extraction) claim(keys *keySet, kind, base string, label func() string) (string, string) {
+	key := keys.claim(base)
+	if x.lists == nil {
+		return key, ""
+	}
+	token := kind + "\x00" + base
+	g := x.groups[token]
+	if g == nil {
+		g = &claimGroup{label: label()}
+		x.groups[token] = g
+		x.budget.used += int64(len(token) + len(g.label))
+	}
+	g.count++
+	return key, token
+}
+
+// pathEntries returns the lists that can place the node being walked by
+// position, outermost first, or nil when x keeps no lists.
+func (x *extraction) pathEntries() []listEntry {
 	if x.lists == nil {
 		return nil
 	}
-	var lists []string
-	for k := 1; k < len(x.path); k++ {
-		if isIndexKey(x.path[k]) {
-			lists = append(lists, siteOf(x.path[:k], ""))
+	var entries []listEntry
+	for k := range x.path {
+		switch {
+		case k > 0 && isIndexKey(x.path[k]):
+			entries = append(entries, listEntry{list: siteOf(x.path[:k], "")})
+		case x.pathGroups[k] != "":
+			entries = append(entries, listEntry{group: x.pathGroups[k]})
 		}
 	}
-	return lists
+	return entries
+}
+
+// resolveLists sets x.lists from the entries each site recorded, keeping a
+// group only when its key was claimed more than once. Every claimant of such
+// a key, the first included, is then placed by position.
+func (x *extraction) resolveLists() {
+	for key, entries := range x.pending {
+		var lists []string
+		for _, e := range entries {
+			switch {
+			case e.list != "":
+				lists = append(lists, e.list)
+			case e.group != "" && x.groups[e.group].count > 1:
+				lists = append(lists, x.groups[e.group].label)
+			}
+		}
+		if len(lists) > 0 {
+			x.lists[key] = lists
+		}
+	}
 }
 
 // isIndexKey reports whether path key k names a list element by its index,
@@ -581,12 +650,12 @@ func siteOf(path []string, leaf string) string {
 
 // push adds key to the path of the node being walked, when sites are kept,
 // and returns the function that removes it.
-func (x *extraction) push(key string) func() {
+func (x *extraction) push(key, group string) func() {
 	if x.sites == nil {
 		return func() {}
 	}
-	x.path = append(x.path, key)
-	return func() { x.path = x.path[:len(x.path)-1] }
+	x.path, x.pathGroups = append(x.path, key), append(x.pathGroups, group)
+	return func() { x.path, x.pathGroups = x.path[:len(x.path)-1], x.pathGroups[:len(x.pathGroups)-1] }
 }
 
 func (x *extraction) addDriver(d DriverImage) {
@@ -761,7 +830,7 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			pop := func() {}
 			if x.sites != nil {
-				pop = x.push(pathKey(n.Content[i].Value))
+				pop = x.push(pathKey(n.Content[i].Value), "")
 			}
 			err := walkForImages(n.Content[i+1], n.Content[i].Value, x)
 			pop()
@@ -812,13 +881,13 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 	}
 	if x.sites != nil {
 		prefix := x.site("") + "|"
-		outer := x.pathLists()
+		outer := x.pathEntries()
 		for _, site := range slices.Sorted(maps.Keys(sites)) {
-			siteLists := slices.Clone(outer)
+			entries := slices.Clone(outer)
 			for _, l := range lists[site] {
-				siteLists = append(siteLists, prefix+l)
+				entries = append(entries, listEntry{list: prefix + l})
 			}
-			x.record(prefix+site, sites[site], siteLists)
+			x.record(prefix+site, sites[site], entries)
 			if x.budget.exceeded() {
 				return x.budget.err()
 			}
@@ -836,18 +905,24 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 // does not depend on the List or its place in the output.
 func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 	var keys *keySet
+	var list string
 	if x.sites != nil {
 		keys = newKeySet()
+	}
+	if x.lists != nil {
+		list = siteOf(x.path, "")
 	}
 	for i, c := range n.Content {
 		pop := func() {}
 		switch {
 		case x.sites != nil && n == x.listItems:
-			path := x.path
-			x.path = []string{x.objectSite(c)}
-			pop = func() { x.path = path }
+			path, groups := x.path, x.pathGroups
+			site, group := x.objectSite(c)
+			x.path, x.pathGroups = []string{site}, []string{group}
+			pop = func() { x.path, x.pathGroups = path, groups }
 		case x.sites != nil:
-			pop = x.push(keys.claim(x.sequenceElement(c, i)))
+			base := x.sequenceElement(c, i)
+			pop = x.push(x.claim(keys, list, base, func() string { return siteOf(x.path, base) }))
 		}
 		err := walkForImages(c, parentKey, x)
 		pop()

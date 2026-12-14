@@ -2051,6 +2051,43 @@ func TestExtractImageSitesWithListsFromYAML(t *testing.T) {
 			},
 		},
 		{
+			name: "documents that share an identity",
+			doc:  "kind: Job\nmetadata: {name: j}\nimage: example.com/a:1\n---\nkind: Job\nmetadata: {name: j}\nimage: example.com/b:1\n",
+			wantSites: map[string]string{
+				"Job j:image":   "example.com/a:1",
+				"Job j#2:image": "example.com/b:1",
+			},
+			wantLists: map[string][]string{
+				"Job j:image":   {`documents "Job j"`},
+				"Job j#2:image": {`documents "Job j"`},
+			},
+		},
+		{
+			name: "list elements that share a name",
+			doc:  "items:\n  - {name: w, image: example.com/a:1}\n  - {name: w, image: example.com/b:1}\n  - {name: v, image: example.com/c:1}\n",
+			wantSites: map[string]string{
+				"document:items[w].image":   "example.com/a:1",
+				"document:items[w]#2.image": "example.com/b:1",
+				"document:items[v].image":   "example.com/c:1",
+			},
+			wantLists: map[string][]string{
+				"document:items[w].image":   {"document:items[w]"},
+				"document:items[w]#2.image": {"document:items[w]"},
+			},
+		},
+		{
+			name: "images that share a site",
+			doc:  "spec:\n  image:\n    repository: example.com/a\n    tag: \"1\"\n  image: example.com/b:2\n",
+			wantSites: map[string]string{
+				"document:spec.image":   "example.com/a:1",
+				"document:spec.image#2": "example.com/b:2",
+			},
+			wantLists: map[string][]string{
+				"document:spec.image":   {"document:spec.image"},
+				"document:spec.image#2": {"document:spec.image"},
+			},
+		},
+		{
 			name: "embedded document under an element without a name",
 			doc: `items:
   - data: |

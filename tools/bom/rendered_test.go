@@ -63,15 +63,22 @@ var fakePinnedImage = "example.com/op/pinned:1.0.0@sha256:" + strings.Repeat("a"
 //   - broken renders a reference with an empty tag, which does not parse.
 //   - digestonly renders an image pinned by digest with no tag.
 //   - pinned renders an image already pinned by digest, with its tag.
+//   - doubled renders two image keys in one container, a mapping of
+//     example.com/op/mapped reading doubled.tag, then a reference reading
+//     doubled.image.
 //   - any other name renders example.com/op/<name>:1.0.0, which no value sets.
 //
 // unnamed renders the containers without names, so their sites name them by
-// index. extra holds YAML documents the render appends. A render without values
+// index. sameName names every container same. split renders each container
+// in a Deployment of its own, all with one identity. extra holds YAML
+// documents the render appends. A render without values
 // returns defaultErr when it is set. A render with values returns probeErr
 // when it is set, and otherwise probeOut when that is set.
 type fakeChart struct {
 	images     []string
 	unnamed    bool
+	sameName   bool
+	split      bool
 	extra      string
 	defaultErr error
 	probeErr   error
@@ -113,8 +120,10 @@ func (f *fakeChart) Render(_ context.Context, in helm.ChartInput) ([]byte, error
 		}
 		return def
 	}
+	const header = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n"
 	var b strings.Builder
-	b.WriteString("apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n")
+	b.WriteString(header)
+	written := 0
 	for _, name := range f.images {
 		image := "example.com/op/" + name + ":1.0.0"
 		switch name {
@@ -197,11 +206,22 @@ func (f *fakeChart) Render(_ context.Context, in helm.ChartInput) ([]byte, error
 		if image == "" {
 			continue
 		}
-		if f.unnamed {
-			fmt.Fprintf(&b, "      - image: %q\n", image)
-			continue
+		if f.split && written > 0 {
+			b.WriteString("---\n" + header)
 		}
-		fmt.Fprintf(&b, "      - name: %s\n        image: %q\n", name, image)
+		written++
+		switch {
+		case name == "doubled":
+			fmt.Fprintf(&b, "      - name: doubled\n        image:\n          repository: example.com/op/mapped\n"+
+				"          tag: %q\n        image: %q\n", value("doubled.tag", "1.0.0"),
+				value("doubled.image", "example.com/op/scalar:1.0.0"))
+		case f.unnamed:
+			fmt.Fprintf(&b, "      - image: %q\n", image)
+		case f.sameName:
+			fmt.Fprintf(&b, "      - name: same\n        image: %q\n", image)
+		default:
+			fmt.Fprintf(&b, "      - name: %s\n        image: %q\n", name, image)
+		}
 	}
 	if f.extra != "" {
 		b.WriteString("---\n" + f.extra)
@@ -211,8 +231,8 @@ func (f *fakeChart) Render(_ context.Context, in helm.ChartInput) ([]byte, error
 
 func (f *fakeChart) defaultRender(t *testing.T) []byte {
 	t.Helper()
-	out, err := (&fakeChart{images: f.images, unnamed: f.unnamed, extra: f.extra}).Render(context.Background(),
-		helm.ChartInput{})
+	out, err := (&fakeChart{images: f.images, unnamed: f.unnamed, sameName: f.sameName, split: f.split,
+		extra: f.extra}).Render(context.Background(), helm.ChartInput{})
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -281,6 +301,8 @@ func TestVerifyRenderedPins(t *testing.T) {
 		file       string // images.yaml of op, none when empty
 		images     []string
 		unnamed    bool             // render the containers without names
+		sameName   bool             // name every container same
+		split      bool             // render each container in a Deployment of its own
 		extra      string           // YAML documents the render appends
 		probeErr   error            // error of the probe render
 		probeOut   string           // output of the probe render, the chart's when empty
@@ -480,6 +502,33 @@ func TestVerifyRenderedPins(t *testing.T) {
 			wantRender: 1,
 			wantMsgs: []string{`pinned images "example.com/op/app:1.0.0" and "example.com/op/sidecar:1.0.0" are found by ` +
 				`index in apps/v1 Deployment:spec.template.spec.containers, so the probe cannot tell`},
+		},
+		{
+			name:       "two pinned images in Deployments that share an identity",
+			file:       renderedFixture(appItem, sidecarItem),
+			images:     []string{"app", "sidecar"},
+			split:      true,
+			wantRender: 1,
+			wantMsgs: []string{`pinned images "example.com/op/app:1.0.0" and "example.com/op/sidecar:1.0.0" are found by ` +
+				`index in documents "apps/v1 Deployment", so the probe cannot tell`},
+		},
+		{
+			name:       "two pinned images in containers that share a name",
+			file:       renderedFixture(appItem, sidecarItem),
+			images:     []string{"app", "sidecar"},
+			sameName:   true,
+			wantRender: 1,
+			wantMsgs: []string{`pinned images "example.com/op/app:1.0.0" and "example.com/op/sidecar:1.0.0" are found by ` +
+				`index in apps/v1 Deployment:spec.template.spec.containers[same], so the probe cannot tell`},
+		},
+		{
+			name: "two pinned images that share a site",
+			file: renderedFixture(`{image: "example.com/op/mapped:1.0.0", pins: [{tag: doubled.tag}]}`,
+				`{image: "example.com/op/scalar:1.0.0", pins: [{reference: doubled.image}]}`),
+			images:     []string{"doubled"},
+			wantRender: 1,
+			wantMsgs: []string{`pinned images "example.com/op/mapped:1.0.0" and "example.com/op/scalar:1.0.0" are found by ` +
+				`index in apps/v1 Deployment:spec.template.spec.containers[doubled].image, so the probe cannot tell`},
 		},
 		{
 			name:       "more lists with pinned images found by index than the cap",
@@ -755,8 +804,8 @@ charts:
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			root := declaredTree(t, tt.file)
-			chart := &fakeChart{images: tt.images, unnamed: tt.unnamed, extra: tt.extra, probeErr: tt.probeErr,
-				probeOut: tt.probeOut}
+			chart := &fakeChart{images: tt.images, unnamed: tt.unnamed, sameName: tt.sameName, split: tt.split,
+				extra: tt.extra, probeErr: tt.probeErr, probeOut: tt.probeOut}
 			err := verifyRenderedPins(context.Background(), root, helmOp(), chart, chart.defaultRender(t))
 			if len(tt.wantMsgs) == 0 {
 				if err != nil {
