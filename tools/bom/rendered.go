@@ -46,9 +46,9 @@ import (
 // carries a probe digest must have held that pin's image in defaultRender and
 // show it with the tag the pin's form gives. Each site that held a pinned
 // image must carry the digest of one of that image's pins, and every other
-// site must render as in defaultRender. So a path that sets a value of another
-// image fails, even when that image still renders elsewhere. The pins are
-// written together, as a bundle would write them, so the check shows what
+// site must render as in defaultRender. So a path that sets an image value of
+// another image fails, even when that image still renders elsewhere. The pins
+// are written together, as a bundle would write them, so the check shows what
 // writing every pin does to each value, not what one pin does without the
 // others, such as set a value another image reads only when its own pin is
 // absent.
@@ -58,7 +58,9 @@ import (
 // it yet. An item for it fails as listed but not rendered. A driver
 // descriptor is not checked either. Its operator completes the tag
 // with the node OS, so no values path pins one image, and the BOM lists it
-// through bom.DriverImage.Qualify.
+// through bom.DriverImage.Qualify. Only image values are compared, so the env,
+// flag and imageTag values a launched template reads, which are resolved only
+// against defaultRender, are not, and a pin that changes one is not caught.
 //
 // It returns nil when c has no images.yaml or the entry has no rendered list.
 // It returns the errors loading and ChartFor return, the error of a probe

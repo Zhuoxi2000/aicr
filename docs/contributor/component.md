@@ -815,8 +815,8 @@ charts:
   first render and show it with the tag the pin's form gives, each value
   that held a pinned image must carry the digest of one of that image's
   pins, and every other value must render the same image, in any spelling.
-  So a path that sets a value of another image fails, even when that image
-  still renders elsewhere. The pins are written together, as a bundle
+  So a path that sets an image value of another image fails, even when that
+  image still renders elsewhere. The pins are written together, as a bundle
   would write them, so the check shows what writing every pin does to each
   value, not what one pin does without the others, such as set a value
   another image reads only when its own pin is absent. The check needs
@@ -854,7 +854,10 @@ charts:
   listed but not rendered. Nor does the check cover a driver descriptor,
   such as a ClusterPolicy `spec.driver`. Its operator completes the tag
   with the node OS, so no values path pins one image, and the list does not
-  name it.
+  name it. It compares image values only, so it does not compare the env,
+  flag and `imageTag` values a `launched` template reads, which it resolves
+  only against the default render. A pin that changes one of them is not
+  caught.
 
   Nothing writes these pins yet. Pinning chart-default images when a
   bundle is built follows in

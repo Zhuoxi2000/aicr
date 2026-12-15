@@ -2164,6 +2164,31 @@ spec:
 			},
 		},
 		{
+			name: "alias to an env entry whose name does not decode",
+			doc: `defs: [&e {name: [HELPER], value: example.com/helper:1}]
+containers:
+  - name: m
+    image: example.com/m:1
+    env: [*e]
+`,
+			wantSites: map[string]string{
+				"document:containers[m].image":  "example.com/m:1",
+				"document:containers[m].env[0]": "example.com/helper:1",
+			},
+			wantLists: map[string][]string{
+				"document:containers[m].env[0]": {"document:containers[m].env"},
+			},
+		},
+		{
+			name: "descriptor under an alias key anchored as image",
+			doc: `keys: [&image img]
+spec:
+  *image : {repository: example.com/a, tag: "1"}
+`,
+			wantSites: map[string]string{"document:spec.img": "example.com/a:1"},
+			wantLists: map[string][]string{},
+		},
+		{
 			name: "scalar where an env entry belongs is skipped",
 			doc: `containers:
   - name: m
@@ -2313,9 +2338,9 @@ func TestExtractImageSitesFromYAML_BudgetCountsSitesListsAndGroups(t *testing.T)
 	groups := len("documents\x00document") + len(`documents "document"`) +
 		len(list+"\x00[0]") + len("document:containers[0]") +
 		len("sites\x00"+site) + len(site)
-	// The site keeps three list entries: the document's group, the index
-	// list and its own group.
-	withLists := sitesOnly + int64(len(list)+groups) + 3*listEntrySize
+	// The site keeps three list entries, the document's group, the index list
+	// and its own group, each charged two string headers.
+	withLists := sitesOnly + int64(len(list)+groups) + 96
 	for _, tt := range []struct {
 		name  string
 		lists bool
