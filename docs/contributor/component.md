@@ -854,10 +854,10 @@ charts:
   listed but not rendered. Nor does the check cover a driver descriptor,
   such as a ClusterPolicy `spec.driver`. Its operator completes the tag
   with the node OS, so no values path pins one image, and the list does not
-  name it. It compares image values only, so it does not compare the env,
-  flag and `imageTag` values a `launched` template reads, which it resolves
-  only against the default render. A pin that changes one of them is not
-  caught.
+  name it. The check compares image values only, so it does not compare the
+  env, flag and `imageTag` values a `launched` template reads, which
+  `make bom-docs` resolves only against the default render. A pin that
+  changes one of them is not caught.
 
   Nothing writes these pins yet. Pinning chart-default images when a
   bundle is built follows in

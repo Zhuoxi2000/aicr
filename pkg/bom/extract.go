@@ -359,8 +359,9 @@ type memberKey struct {
 }
 
 // member returns the value node of key in mapping n after its YAML merge
-// keys apply, following aliases, or nil. A key in n wins over a merged one,
-// and an earlier merge target wins over a later one.
+// keys apply as Kubernetes applies them, following aliases, or nil. Each merge
+// key applies in place, so a later key overrides an earlier one, and in a
+// list of merge targets an earlier one overrides a later one.
 func (x *extraction) member(n *yaml.Node, key string) *yaml.Node {
 	if n == nil {
 		return nil
@@ -376,28 +377,30 @@ func (x *extraction) member(n *yaml.Node, key string) *yaml.Node {
 	}
 	x.members[mk] = nil
 	var v *yaml.Node
-	var targets []*yaml.Node
-	for i := 0; i+1 < len(n.Content) && v == nil; i += 2 {
+	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, val := dealias(n.Content[i]), n.Content[i+1]
 		switch {
 		case k.ShortTag() == yamlMergeTag:
-			if t := dealias(val); t.Kind == yaml.SequenceNode {
-				targets = append(targets, t.Content...)
-			} else {
-				targets = append(targets, t)
+			targets := mergeTargets(val)
+			for j := len(targets) - 1; j >= 0; j-- {
+				if t := x.member(targets[j], key); t != nil {
+					v = t
+				}
 			}
 		case k.Value == key:
 			v = dealias(val)
 		}
 	}
-	for _, t := range targets {
-		if v != nil {
-			break
-		}
-		v = x.member(t, key)
-	}
 	x.members[mk] = v
 	return v
+}
+
+// mergeTargets returns the mappings merge key value v names, one or a list.
+func mergeTargets(v *yaml.Node) []*yaml.Node {
+	if t := dealias(v); t.Kind == yaml.SequenceNode {
+		return t.Content
+	}
+	return []*yaml.Node{v}
 }
 
 // memberScalar returns the trimmed scalar value of member key of mapping n,
@@ -787,12 +790,17 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 		return err
 	}
 	if n.Kind == yaml.MappingNode || n.Kind == yaml.SequenceNode {
+		// A node the walk is already inside, reached again through an alias
+		// or a merge, adds nothing, so walking it again would only recurse.
+		if x.walking[n] {
+			return nil
+		}
 		x.walking[n] = true
 		defer delete(x.walking, n)
 	}
 	switch n.Kind {
 	case yaml.MappingNode:
-		content, own, err := x.effectiveContent(n)
+		entries, err := x.effectiveContent(n)
 		if err != nil {
 			return err
 		}
@@ -811,10 +819,10 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 			verNode, shaNode                            *yaml.Node
 			imgMappings, imgMappingKeys                 []*yaml.Node
 		)
-		for i := 0; i+1 < len(content); i += 2 {
+		for _, e := range entries {
 			// A key is read as the text it resolves to, as YAML and merge
 			// precedence read it, not by an alias's anchor name.
-			k, v := content[i], content[i+1]
+			k, v := e.k, e.v
 			key, target := dealias(k).Value, dealias(v)
 			if isStructuredImageKey(key) && target.Kind == yaml.MappingNode {
 				imgMappings = append(imgMappings, target)
@@ -856,8 +864,7 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 			}
 			if isLikelyImage(withDigest) {
 				if driverKind, site, ok := driverKindFor(x.kind, parentKey); ok {
-					effective := &yaml.Node{Kind: yaml.MappingNode, Content: content}
-					x.addDriver(newDriverImage(driverKind, site, withDigest, effective, x.driverOff))
+					x.addDriver(newDriverImage(driverKind, site, withDigest, entriesNode(entries), x.driverOff))
 				} else {
 					x.add(withDigest, imageKey)
 				}
@@ -869,8 +876,8 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 
 		// Second pass: recurse into every value to catch image references
 		// nested deeper in the document.
-		for i := 0; i+1 < len(content); i += 2 {
-			if err := x.walkMapValue(content[i], content[i+1], i >= own); err != nil {
+		for _, e := range entries {
+			if err := x.walkMapValue(e.k, e.v, e.inherited); err != nil {
 				return err
 			}
 		}
@@ -884,12 +891,7 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 		}
 	case yaml.AliasNode:
 		// Follow the anchor target so an `image:` value reached via *alias
-		// is still surveyed. Rare in K8s manifests but cheap to handle. An
-		// alias back into a node still being walked adds nothing, as merging
-		// a mapping into itself leaves it as it is.
-		if x.walking[n.Alias] {
-			return nil
-		}
+		// is still surveyed. Rare in K8s manifests but cheap to handle.
 		if x.budget != nil {
 			x.budget.aliasDepth++
 			defer func() { x.budget.aliasDepth-- }()
@@ -940,64 +942,79 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 	return nil
 }
 
-// effectiveContent returns the key and value nodes of mapping n as
-// Kubernetes reads it once its YAML merge keys apply, and how many of them
-// are n's own, which come first. Each key of a merge target follows unless an
-// earlier key set it, an earlier target winning over a later one. With a
-// budget, each inherited key counts as an alias visit, and effectiveContent
-// returns the budget's error once x is past its budget.
-func (x *extraction) effectiveContent(n *yaml.Node) ([]*yaml.Node, int, error) {
-	if !slices.ContainsFunc(n.Content, func(k *yaml.Node) bool { return dealias(k).ShortTag() == yamlMergeTag }) {
-		return n.Content, len(n.Content), nil
+// entriesNode returns a mapping node holding entries in order.
+func entriesNode(entries []mapEntry) *yaml.Node {
+	n := &yaml.Node{Kind: yaml.MappingNode, Content: make([]*yaml.Node, 0, 2*len(entries))}
+	for _, e := range entries {
+		n.Content = append(n.Content, e.k, e.v)
 	}
-	var content []*yaml.Node
-	set := map[string]bool{}
+	return n
+}
+
+// mapEntry is one key and value of a mapping as Kubernetes reads it, with
+// whether a merge key brought it in.
+type mapEntry struct {
+	k, v      *yaml.Node
+	inherited bool
+}
+
+// effectiveContent returns the entries of mapping n as Kubernetes reads it
+// once its YAML merge keys apply. Each merge key applies in place, so a later
+// key overrides an earlier one, and in a list of merge targets an earlier one
+// overrides a later one. A mapping without a merge key keeps all its entries.
+// With a budget, each inherited key counts as an alias visit, and
+// effectiveContent returns the budget's error once x is past its budget.
+func (x *extraction) effectiveContent(n *yaml.Node) ([]mapEntry, error) {
+	if !slices.ContainsFunc(n.Content, func(k *yaml.Node) bool { return dealias(k).ShortTag() == yamlMergeTag }) {
+		entries := make([]mapEntry, 0, len(n.Content)/2)
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			entries = append(entries, mapEntry{k: n.Content[i], v: n.Content[i+1]})
+		}
+		return entries, nil
+	}
+	var order []string
+	byKey := map[string]mapEntry{}
 	merging := map[*yaml.Node]bool{}
-	var merge func(m *yaml.Node, own bool) error
-	merge = func(m *yaml.Node, own bool) error {
-		// A target already being merged is skipped, which ends a cycle.
+	var apply func(m *yaml.Node, inherited bool) error
+	apply = func(m *yaml.Node, inherited bool) error {
+		// A target already being applied is skipped, which ends a cycle.
 		if m = dealias(m); m.Kind != yaml.MappingNode || merging[m] {
 			return nil
 		}
 		merging[m] = true
-		var targets []*yaml.Node
+		defer delete(merging, m)
 		for i := 0; i+1 < len(m.Content); i += 2 {
 			k := dealias(m.Content[i])
-			switch {
-			case k.ShortTag() == yamlMergeTag:
-				if t := dealias(m.Content[i+1]); t.Kind == yaml.SequenceNode {
-					targets = append(targets, t.Content...)
-				} else {
-					targets = append(targets, t)
-				}
-			case own || !set[k.Value]:
-				if !own && x.budget != nil {
-					x.budget.aliasVisits++
-					if x.budget.exceeded() {
-						return x.budget.err()
+			if k.ShortTag() == yamlMergeTag {
+				targets := mergeTargets(m.Content[i+1])
+				for j := len(targets) - 1; j >= 0; j-- {
+					if err := apply(targets[j], true); err != nil {
+						return err
 					}
 				}
-				set[k.Value] = true
-				content = append(content, m.Content[i], m.Content[i+1])
+				continue
 			}
-		}
-		for _, t := range targets {
-			if err := merge(t, false); err != nil {
-				return err
+			if inherited && x.budget != nil {
+				x.budget.aliasVisits++
+				if x.budget.exceeded() {
+					return x.budget.err()
+				}
 			}
+			if _, ok := byKey[k.Value]; !ok {
+				order = append(order, k.Value)
+			}
+			byKey[k.Value] = mapEntry{k: m.Content[i], v: m.Content[i+1], inherited: inherited}
 		}
 		return nil
 	}
-	if err := merge(n, true); err != nil {
-		return nil, 0, err
+	if err := apply(n, false); err != nil {
+		return nil, err
 	}
-	own := 0
-	for i := 0; i+1 < len(n.Content); i += 2 {
-		if dealias(n.Content[i]).ShortTag() != yamlMergeTag {
-			own += 2
-		}
+	entries := make([]mapEntry, 0, len(order))
+	for _, key := range order {
+		entries = append(entries, byKey[key])
 	}
-	return content, own, nil
+	return entries, nil
 }
 
 // walkMapValue walks value v of mapping key k, naming the path by the key it
@@ -1585,10 +1602,11 @@ type containerFields struct {
 }
 
 // containerFieldsOf returns the image, args, command and env value nodes of
-// mapping n after its merge keys apply. A key in n wins over a merged one, and
-// an earlier merge target wins over a later one. memo holds each mapping
-// already resolved, so a target merged many times is resolved once, and maps a
-// mapping still being resolved to nil, so an alias cycle ends.
+// mapping n after its merge keys apply as Kubernetes applies them. Each merge
+// key applies in place, so a later key overrides an earlier one, and in a list
+// of merge targets an earlier one overrides a later one. memo holds each
+// mapping already resolved, so a target merged many times is resolved once,
+// and maps a mapping still being resolved to nil, so an alias cycle ends.
 func containerFieldsOf(n *yaml.Node, memo map[*yaml.Node]*containerFields) containerFields {
 	n = dealias(n)
 	if n.Kind != yaml.MappingNode {
@@ -1602,17 +1620,17 @@ func containerFieldsOf(n *yaml.Node, memo map[*yaml.Node]*containerFields) conta
 	}
 	memo[n] = nil
 	var f containerFields
-	var merged []containerFields
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := dealias(n.Content[i]), n.Content[i+1]
 		// A quoted "<<" is a string key, so the resolved tag decides a merge.
 		if k.ShortTag() == yamlMergeTag {
-			targets := []*yaml.Node{v}
-			if t := dealias(v); t.Kind == yaml.SequenceNode {
-				targets = t.Content
-			}
-			for _, t := range targets {
-				merged = append(merged, containerFieldsOf(t, memo))
+			targets := mergeTargets(v)
+			for j := len(targets) - 1; j >= 0; j-- {
+				m := containerFieldsOf(targets[j], memo)
+				f.image = cmp.Or(m.image, f.image)
+				f.args = cmp.Or(m.args, f.args)
+				f.command = cmp.Or(m.command, f.command)
+				f.env = cmp.Or(m.env, f.env)
 			}
 			continue
 		}
@@ -1626,12 +1644,6 @@ func containerFieldsOf(n *yaml.Node, memo map[*yaml.Node]*containerFields) conta
 		case keyEnv:
 			f.env = v
 		}
-	}
-	for _, m := range merged {
-		f.image = cmp.Or(f.image, m.image)
-		f.args = cmp.Or(f.args, m.args)
-		f.command = cmp.Or(f.command, m.command)
-		f.env = cmp.Or(f.env, m.env)
 	}
 	memo[n] = &f
 	return f

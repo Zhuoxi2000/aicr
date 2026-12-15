@@ -943,7 +943,7 @@ spec:
 			want: []string{"quay.io/team/first:v1", "quay.io/team/operator:v1"},
 		},
 		{
-			name: "explicit args before the merge key win",
+			name: "merge key after explicit args overrides them, as Kubernetes reads it",
 			doc: `defaults: &base
   args:
     - --worker-image=quay.io/team/default:v1
@@ -953,6 +953,20 @@ spec:
       args:
         - --worker-image=quay.io/team/override:v1
       <<: *base
+`,
+			want: []string{"quay.io/team/default:v1", "quay.io/team/operator:v1"},
+		},
+		{
+			name: "explicit args after the merge key win",
+			doc: `defaults: &base
+  args:
+    - --worker-image=quay.io/team/default:v1
+spec:
+  containers:
+    - image: quay.io/team/operator:v1
+      <<: *base
+      args:
+        - --worker-image=quay.io/team/override:v1
 `,
 			want: []string{"quay.io/team/operator:v1", "quay.io/team/override:v1"},
 		},
@@ -2167,6 +2181,29 @@ containers:
 			wantLists: map[string][]string{},
 		},
 		{
+			name:      "merge key after an own image overrides it",
+			doc:       "containers:\n  - name: m\n    image: example.com/a:1\n    <<: {image: example.com/b:1}\n",
+			wantSites: map[string]string{"document:containers[m].image": "example.com/b:1"},
+			wantLists: map[string][]string{},
+		},
+		{
+			name:      "earlier merge target in a list wins",
+			doc:       "containers:\n  - name: m\n    <<: [{image: example.com/a:1}, {image: example.com/b:1}]\n",
+			wantSites: map[string]string{"document:containers[m].image": "example.com/a:1"},
+			wantLists: map[string][]string{},
+		},
+		{
+			name: "List envelope test reads a merged metadata.name",
+			doc: `apiVersion: v1
+kind: PodList
+metadata: {<<: {name: p}}
+items:
+  - {apiVersion: v1, kind: Pod, metadata: {name: a}, image: example.com/a:1}
+`,
+			wantSites: map[string]string{`v1 PodList p:items[object="v1 Pod a"].image`: "example.com/a:1"},
+			wantLists: map[string][]string{},
+		},
+		{
 			name: "alias key names the path by the key it resolves to",
 			doc: `names: [&slot worker]
 spec:
@@ -2514,6 +2551,66 @@ spec:
 	}
 	if len(set.Drivers) != 1 || len(set.Images) != 0 {
 		t.Errorf("drivers = %+v, images = %v, want one driver and no images", set.Drivers, set.Images)
+	}
+}
+
+func TestExtractImagesFromYAML_CyclesEnd(t *testing.T) {
+	for _, tt := range []struct {
+		name, doc string
+		want      map[string]string
+	}{
+		{"alias back into an ancestor", "a: &a\n  b: *a\n  image: example.com/a:1\n",
+			map[string]string{"document:a.image": "example.com/a:1"}},
+		{"merge of an ancestor", "a: &a\n  b:\n    <<: *a\n    image: example.com/a:1\n",
+			map[string]string{"document:a.b.image": "example.com/a:1"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sites, err := ExtractImageSitesFromYAML([]byte(tt.doc))
+			if err != nil {
+				t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+			}
+			if !maps.Equal(sites, tt.want) {
+				t.Errorf("sites = %v, want %v", sites, tt.want)
+			}
+			set, err := ExtractImageSetFromYAML([]byte(tt.doc))
+			if err != nil || !slices.Equal(set.Images, []string{"example.com/a:1"}) {
+				t.Errorf("ExtractImageSetFromYAML() = %v, %v, want example.com/a:1 and no error", set.Images, err)
+			}
+		})
+	}
+}
+
+func TestExtractImageSetFromYAML_InheritedDisabledDriverDisablesSidecars(t *testing.T) {
+	const sidecars = `  gds:
+    enabled: true
+    repository: nvcr.io/nvidia/cloud-native
+    image: nvidia-fs
+    version: "2.26.6"
+  gdrcopy:
+    enabled: true
+    repository: nvcr.io/nvidia/cloud-native
+    image: gdrdrv
+    version: "v2.5"
+`
+	head := "apiVersion: nvidia.com/v1\nkind: ClusterPolicy\nmetadata: {name: c}\n"
+	for _, tt := range []struct{ name, doc string }{
+		{"spec inherits the driver", head + "spec:\n  <<: {driver: {enabled: false}}\n" + sidecars},
+		{"the policy inherits spec", head + "<<:\n spec:\n  driver: {enabled: false}\n" + sidecars},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			set, err := ExtractImageSetFromYAML([]byte(tt.doc))
+			if err != nil {
+				t.Fatalf("ExtractImageSetFromYAML() error = %v", err)
+			}
+			if len(set.Drivers) != 2 {
+				t.Fatalf("drivers = %+v, want gds and gdrcopy", set.Drivers)
+			}
+			for _, d := range set.Drivers {
+				if !d.Disabled {
+					t.Errorf("driver %s = %+v, want Disabled, since spec.driver.enabled is false", d.Site, d)
+				}
+			}
+		})
 	}
 }
 
