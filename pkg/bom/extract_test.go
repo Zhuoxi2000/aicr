@@ -1041,14 +1041,14 @@ func TestContainerValueImagesScansEachMappingOnce(t *testing.T) {
 	n := doc.Content[0]
 	x := &extraction{containers: map[*yaml.Node]*containerFields{}, scanned: map[*yaml.Node][]passedImage{}}
 	want := []passedImage{{image: "quay.io/team/worker:v1", field: "args", name: "--worker-image", index: 0}}
-	if got := containerValueImages(n, x); !reflect.DeepEqual(got, want) {
-		t.Fatalf("first containerValueImages() = %v, want %v", got, want)
+	if got, err := containerValueImages(n, x); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("first containerValueImages() = %v, %v, want %v", got, err, want)
 	}
 	if found, ok := x.scanned[n]; !ok || found != nil {
 		t.Errorf("scanned[n] = %v, %v, want a nil marker when x keeps no sites", found, ok)
 	}
-	if got := containerValueImages(n, x); got != nil {
-		t.Errorf("second containerValueImages() = %v, want nil", got)
+	if got, err := containerValueImages(n, x); err != nil || got != nil {
+		t.Errorf("second containerValueImages() = %v, %v, want nil", got, err)
 	}
 }
 
@@ -2728,42 +2728,79 @@ spec:
 }
 
 func TestExtractImagesFromYAML_ListItemDispatchesDrivers(t *testing.T) {
-	doc := []byte(`apiVersion: v1
-kind: List
-items:
-  - apiVersion: nvidia.com/v1
-    kind: ClusterPolicy
-    metadata: {name: c}
-    spec:
-      driver: {enabled: false, repository: nvcr.io/nvidia, image: driver, version: "580.65.06"}
-      gds: {enabled: true, repository: nvcr.io/nvidia/cloud-native, image: nvidia-fs, version: "2.26.6"}
-  - apiVersion: v1
-    kind: Pod
-    metadata: {name: p}
-    spec:
-      containers: [{name: a, image: example.com/a:1}]
-`)
-	set, err := ExtractImageSetFromYAML(doc)
-	if err != nil {
-		t.Fatalf("ExtractImageSetFromYAML() error = %v", err)
-	}
-	if len(set.Drivers) != 2 {
-		t.Fatalf("drivers = %+v, want the policy's driver and gds", set.Drivers)
-	}
-	for _, d := range set.Drivers {
-		if !d.Disabled {
-			t.Errorf("driver %s = %+v, want Disabled, since spec.driver.enabled is false", d.Site, d)
+	policy := `apiVersion: nvidia.com/v1
+kind: ClusterPolicy
+metadata: {name: c}
+spec:
+  driver: {enabled: false, repository: nvcr.io/nvidia, image: driver, version: "580.65.06"}
+  gds: {enabled: true, repository: nvcr.io/nvidia/cloud-native, image: nvidia-fs, version: "2.26.6"}
+`
+	pod := "{apiVersion: v1, kind: Pod, metadata: {name: p}, spec: {containers: [{name: a, image: example.com/a:1}]}}"
+	list := func(items ...string) string {
+		var b strings.Builder
+		b.WriteString("apiVersion: v1\nkind: List\nmetadata: {}\nitems:\n")
+		for _, item := range items {
+			b.WriteString("  - " + strings.ReplaceAll(strings.TrimSuffix(item, "\n"), "\n", "\n    ") + "\n")
 		}
+		return b.String()
 	}
-	if want := []string{"example.com/a:1"}; !slices.Equal(set.Images, want) {
-		t.Errorf("images = %v, want %v from the Pod", set.Images, want)
+	for _, tt := range []struct{ name, doc string }{
+		{"in a List", list(policy, pod)},
+		{"in a List inside a List", list(list(policy), pod)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			set, err := ExtractImageSetFromYAML([]byte(tt.doc))
+			if err != nil {
+				t.Fatalf("ExtractImageSetFromYAML() error = %v", err)
+			}
+			if len(set.Drivers) != 2 {
+				t.Fatalf("drivers = %+v, want the policy's driver and gds", set.Drivers)
+			}
+			for _, d := range set.Drivers {
+				if !d.Disabled {
+					t.Errorf("driver %s = %+v, want Disabled, since spec.driver.enabled is false", d.Site, d)
+				}
+			}
+			if want := []string{"example.com/a:1"}; !slices.Equal(set.Images, want) {
+				t.Errorf("images = %v, want %v from the Pod", set.Images, want)
+			}
+			sites, err := ExtractImageSitesFromYAML([]byte(tt.doc))
+			if err != nil {
+				t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+			}
+			if want := map[string]string{"v1 Pod p:spec.containers[a].image": "example.com/a:1"}; !maps.Equal(sites, want) {
+				t.Errorf("sites = %v, want %v", sites, want)
+			}
+		})
 	}
-	sites, err := ExtractImageSitesFromYAML(doc)
-	if err != nil {
-		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+}
+
+func TestExtractImageSitesFromYAML_SharedSequenceDecodeCountsAsAliasVisits(t *testing.T) {
+	doc := func(imageKey string) []byte {
+		return []byte("seq: &s [" + strings.TrimSuffix(strings.Repeat("a, ", 100), ", ") + "]\n" +
+			"c0: {" + imageKey + ": example.com/a:1, args: *s}\n" +
+			"c1: {" + imageKey + ": example.com/a:1, args: *s}\n")
 	}
-	if want := map[string]string{"v1 Pod p:spec.containers[a].image": "example.com/a:1"}; !maps.Equal(sites, want) {
-		t.Errorf("sites = %v, want %v", sites, want)
+	visits := func(imageKey string) int64 {
+		budget := newSiteBudget()
+		if _, _, _, err := extractImages(doc(imageKey), budget, false); err != nil {
+			t.Fatalf("extractImages() error = %v", err)
+		}
+		return budget.aliasVisits
+	}
+	if got := visits("image") - visits("name"); got != 100 {
+		t.Errorf("decode visits = %d, want 100, one per element for the second container's decode of the shared args", got)
+	}
+	// The first container's walk of the args visits 101 nodes, and the second
+	// container's decode takes the count past 150 before its own walk.
+	budget := &siteBudget{limit: 1 << 20, aliasLimit: 150}
+	_, sites, _, err := extractImages(doc("image"), budget, false)
+	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "visits more than 150")
+	if sites != nil {
+		t.Errorf("sites = %v, want nil with the error", sites)
+	}
+	if budget.aliasVisits != 201 {
+		t.Errorf("alias visits = %d, want 201, stopping at the decode", budget.aliasVisits)
 	}
 }
 

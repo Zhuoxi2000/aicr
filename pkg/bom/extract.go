@@ -289,6 +289,7 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 	}
 	if budget != nil {
 		x.budget = budget
+		x.decoded = map[*yaml.Node]bool{}
 		x.sites = map[string]string{}
 		x.siteKeys = newKeySet()
 		x.documents = newKeySet()
@@ -459,7 +460,9 @@ func EachYAMLDocument(data []byte, fn func(*yaml.Node) error) error {
 // spec.driver.enabled=false. containers caches containerFieldsOf for every
 // mapping resolved so far, and scanned holds what containerValueImages found in
 // each mapping it has read, since the walk reaches a mapping again through each
-// alias.
+// alias. decoded, when not nil, holds each args, command and env sequence a
+// container has decoded, so another container that shares one is charged for
+// it.
 // sites, when not nil, maps the site of each image to it, and path holds the
 // document's site and the keys from it to the node being walked.
 type extraction struct {
@@ -468,6 +471,7 @@ type extraction struct {
 	kind       string
 	driverOff  bool
 	containers map[*yaml.Node]*containerFields
+	decoded    map[*yaml.Node]bool
 	walking    map[*yaml.Node]bool
 	scanned    map[*yaml.Node][]passedImage
 	sites      map[string]string
@@ -534,7 +538,11 @@ func (x *extraction) visit() error {
 // addPassed records the images container mapping n passes to its process. It
 // returns the budget's error as soon as a site takes x past its budget.
 func (x *extraction) addPassed(n *yaml.Node) error {
-	for _, p := range containerValueImages(n, x) {
+	passed, err := containerValueImages(n, x)
+	if err != nil {
+		return err
+	}
+	for _, p := range passed {
 		if x.sites == nil {
 			x.seen[p.image] = struct{}{}
 			continue
@@ -1068,13 +1076,18 @@ func (x *extraction) walkMapValue(k, v *yaml.Node, inherited, atRoot bool) error
 // function that restores the walk's state.
 func (x *extraction) enterObject(n *yaml.Node) func() {
 	kind, driverOff, path, groups := x.kind, x.driverOff, x.path, x.pathGroups
+	root, envelope, items := x.root, x.envelope, x.listItems
 	x.kind = x.memberScalar(n, "kind")
 	x.driverOff = x.kind == kindClusterPolicy && x.clusterPolicyDriverOff(n)
+	x.root, x.envelope, x.listItems = dealias(n), x.isListEnvelope(n), nil
 	if x.sites != nil {
 		site, group := x.objectSite(n)
 		x.path, x.pathGroups = []string{site}, []string{group}
 	}
-	return func() { x.kind, x.driverOff, x.path, x.pathGroups = kind, driverOff, path, groups }
+	return func() {
+		x.kind, x.driverOff, x.path, x.pathGroups = kind, driverOff, path, groups
+		x.root, x.envelope, x.listItems = root, envelope, items
+	}
 }
 
 // walkSequence walks each element of list n, naming it in the path by
@@ -1516,24 +1529,30 @@ func (p passedImage) leaf() string {
 // in such an element that starts with "-", or an env entry's value, when n
 // also has an image scalar, set directly or through a YAML merge key. Each
 // value must pass isPassedImage. For a mapping x has already scanned, it
-// returns what it found then when x keeps sites, and otherwise nil.
-func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
+// returns what it found then when x keeps sites, and otherwise nil. It returns
+// the budget's error once decoding a shared sequence takes x past its budget.
+func containerValueImages(n *yaml.Node, x *extraction) ([]passedImage, error) {
 	if found, ok := x.scanned[n]; ok {
 		if x.sites != nil {
-			return found
+			return found, nil
 		}
-		return nil
+		return nil, nil
 	}
 	x.scanned[n] = nil
 	f := containerFieldsOf(n, x.containers)
 	if f.image == nil || (f.args == nil && f.command == nil && f.env == nil) {
-		return nil
+		return nil, nil
 	}
 	// Decoding a whole wide mapping, such as a ConfigMap's data, takes time
 	// quadratic in its key count, so only the four resolved values are decoded.
 	var image string
 	if f.image.Decode(&image) != nil || image == "" {
-		return nil
+		return nil, nil
+	}
+	for _, seq := range []*yaml.Node{f.args, f.command, f.env} {
+		if err := x.chargeDecode(seq); err != nil {
+			return nil, err
+		}
 	}
 	args, argsAt := decodeElements[string](f.args, yaml.ScalarNode, nil)
 	command, commandAt := decodeElements[string](f.command, yaml.ScalarNode, nil)
@@ -1580,7 +1599,29 @@ func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
 	if x.sites != nil {
 		x.scanned[n] = out
 	}
-	return out
+	return out, nil
+}
+
+// chargeDecode charges each element of sequence n as an alias visit when
+// another container has already decoded n, before n is decoded again. Many
+// containers can share one sequence through aliases or merge keys, so
+// decoding it for each would otherwise expand a render past its size.
+func (x *extraction) chargeDecode(n *yaml.Node) error {
+	if x.decoded == nil || n == nil {
+		return nil
+	}
+	if n = dealias(n); n.Kind != yaml.SequenceNode {
+		return nil
+	}
+	if !x.decoded[n] {
+		x.decoded[n] = true
+		return nil
+	}
+	x.budget.aliasVisits += int64(len(n.Content))
+	if x.budget.exceeded() {
+		return x.budget.err()
+	}
+	return nil
 }
 
 // decodeElements decodes each element of sequence n into a T and returns the
