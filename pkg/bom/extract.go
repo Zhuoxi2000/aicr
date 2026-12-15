@@ -256,8 +256,7 @@ func newSiteBudget() *siteBudget {
 	return &siteBudget{limit: defaults.MaxImageSiteBytes, aliasLimit: defaults.MaxImageSiteAliasVisits}
 }
 
-// exceeded reports whether b has gone past either limit. A nil b keeps
-// nothing.
+// exceeded reports whether b has gone past either limit. A nil b never has.
 func (b *siteBudget) exceeded() bool {
 	return b != nil && (b.used > b.limit || b.aliasVisits > b.aliasLimit)
 }
@@ -361,9 +360,7 @@ type memberKey struct {
 
 // member returns the value node of key in mapping n after its YAML merge
 // keys apply, following aliases, or nil. A key in n wins over a merged one,
-// and an earlier merge target wins over a later one. x.members holds each
-// lookup already made, so each mapping and key is resolved once, and maps a
-// lookup still being resolved to nil, so a merge cycle ends.
+// and an earlier merge target wins over a later one.
 func (x *extraction) member(n *yaml.Node, key string) *yaml.Node {
 	if n == nil {
 		return nil
@@ -371,6 +368,8 @@ func (x *extraction) member(n *yaml.Node, key string) *yaml.Node {
 	if n = dealias(n); n.Kind != yaml.MappingNode {
 		return nil
 	}
+	// Each mapping and key is resolved once. A lookup still being resolved
+	// reads as nil, so a merge cycle ends.
 	mk := memberKey{n, key}
 	if v, ok := x.members[mk]; ok {
 		return v
@@ -410,11 +409,12 @@ func (x *extraction) memberScalar(n *yaml.Node, key string) string {
 	return ""
 }
 
-// keySet hands out keys that no earlier claim returned. next holds the count
-// each base resumes from, so claiming one base n times takes time linear in n.
+// keySet hands out keys that no earlier claim returned.
 type keySet struct {
 	taken map[string]bool
-	next  map[string]int
+	// next is the count each base resumes from, so claiming one base n times
+	// takes time linear in n.
+	next map[string]int
 }
 
 func newKeySet() *keySet {
@@ -942,11 +942,10 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 
 // effectiveContent returns the key and value nodes of mapping n as
 // Kubernetes reads it once its YAML merge keys apply, and how many of them
-// are n's own. n's own keys come first, then each key of its merge targets
-// that no earlier key set, an earlier target winning over a later one, so a
-// key is walked once and an overridden value not at all. A merge target
-// already being merged is skipped, which ends a cycle. With a budget, each
-// inherited key counts as a node walked through an alias before it is added.
+// are n's own, which come first. Each key of a merge target follows unless an
+// earlier key set it, an earlier target winning over a later one. With a
+// budget, each inherited key counts as an alias visit, and effectiveContent
+// returns the budget's error once x is past its budget.
 func (x *extraction) effectiveContent(n *yaml.Node) ([]*yaml.Node, int, error) {
 	if !slices.ContainsFunc(n.Content, func(k *yaml.Node) bool { return dealias(k).ShortTag() == yamlMergeTag }) {
 		return n.Content, len(n.Content), nil
@@ -956,6 +955,7 @@ func (x *extraction) effectiveContent(n *yaml.Node) ([]*yaml.Node, int, error) {
 	merging := map[*yaml.Node]bool{}
 	var merge func(m *yaml.Node, own bool) error
 	merge = func(m *yaml.Node, own bool) error {
+		// A target already being merged is skipped, which ends a cycle.
 		if m = dealias(m); m.Kind != yaml.MappingNode || merging[m] {
 			return nil
 		}
@@ -1063,9 +1063,8 @@ func (x *extraction) sequenceElement(c *yaml.Node, i int) string {
 }
 
 // isListEnvelope reports whether document root n is a Kubernetes List, such
-// as a List or a PodList, which carries other objects under items. Its kind
-// ends in List and it has no metadata.name. A resource of a kind ending in
-// List that has a name is an object of its own, so its items keep its path.
+// as a List or a PodList, whose kind ends in List and that has no
+// metadata.name.
 func (x *extraction) isListEnvelope(n *yaml.Node) bool {
 	return strings.HasSuffix(x.memberScalar(n, "kind"), "List") &&
 		x.memberScalar(x.member(n, "metadata"), "name") == ""
@@ -1523,11 +1522,10 @@ func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
 
 // decodeElements decodes each element of sequence n into a T and returns the
 // values with their indexes in n. An element of kind is kept even when one of
-// its members does not decode, as decoding the whole sequence keeps it, so an
-// env entry with a malformed name still yields its value. An element of
-// another kind, such as a mapping in a list of strings, is skipped, so the
-// elements after it keep their own indexes. A nil n or one that is not a
-// sequence decodes to none.
+// its members does not decode, so an env entry with a malformed name still
+// yields its value. An element of another kind, such as a mapping in a list
+// of strings, is skipped, and the elements after it keep their own indexes. A
+// nil n or one that is not a sequence decodes to none.
 func decodeElements[T any](n *yaml.Node, kind yaml.Kind) ([]T, []int) {
 	if n == nil {
 		return nil, nil

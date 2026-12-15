@@ -235,8 +235,9 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 			case !inDefault:
 				report("%s: writing probe digest %s renders %s at %s, which shows "+
 					"no image in the default render. Point the pin at the value that renders this image, and check "+
-					"that the chart does not derive any part of the site from the image reference: an object's "+
-					"apiVersion, kind, namespace or name, a list element's name, an env or flag name, or a map key",
+					"that the chart does not derive any part of the site, such as an object's apiVersion, kind, "+
+					"namespace or name, a list element's name, an env or flag name, or a map key, from the image "+
+					"reference",
 					all[i], p.digest, after, site)
 			case was.normalized != p.want.normalized:
 				report("%s: writing probe digest %s renders %s at %s, which held "+
