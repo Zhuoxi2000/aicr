@@ -286,13 +286,13 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 		containers: map[*yaml.Node]*containerFields{},
 		walking:    map[*yaml.Node]bool{},
 		scanned:    map[*yaml.Node][]passedImage{},
+		members:    map[memberKey]*yaml.Node{},
 	}
 	if budget != nil {
 		x.budget = budget
 		x.sites = map[string]string{}
 		x.siteKeys = newKeySet()
 		x.documents = newKeySet()
-		x.members = map[memberKey]*yaml.Node{}
 		if withLists {
 			x.lists = map[string][]string{}
 			x.pending = map[string][]listEntry{}
@@ -301,7 +301,7 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 	}
 	err := EachYAMLDocument(data, func(node *yaml.Node) error {
 		x.kind = documentKind(node)
-		x.driverOff = x.kind == kindClusterPolicy && clusterPolicyDriverOff(node)
+		x.driverOff = x.kind == kindClusterPolicy && x.clusterPolicyDriverOff(node)
 		if x.sites != nil {
 			var root *yaml.Node
 			if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
@@ -744,13 +744,13 @@ func mappingScalar(n *yaml.Node, key string) string {
 }
 
 // clusterPolicyDriverOff reports whether the ClusterPolicy document doc sets
-// spec.driver.enabled to false.
-func clusterPolicyDriverOff(doc *yaml.Node) bool {
+// spec.driver.enabled to false, read after YAML merge keys apply.
+func (x *extraction) clusterPolicyDriverOff(doc *yaml.Node) bool {
 	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
 		return false
 	}
-	driver := mappingValue(mappingValue(doc.Content[0], keySpec), keyDriver)
-	return driver != nil && strings.EqualFold(mappingScalar(driver, keyEnabled), "false")
+	driver := x.member(x.member(doc.Content[0], keySpec), keyDriver)
+	return driver != nil && strings.EqualFold(x.memberScalar(driver, keyEnabled), "false")
 }
 
 // driverKindFor reports whether a descriptor under parentKey in a document of

@@ -2470,6 +2470,36 @@ spec:
 	}
 }
 
+func TestExtractImageSetFromYAML_InheritedDriverOffDisablesSidecars(t *testing.T) {
+	doc := `apiVersion: nvidia.com/v1
+kind: ClusterPolicy
+metadata: {name: c}
+spec:
+  driver:
+    <<: {enabled: false}
+    repository: nvcr.io/nvidia
+    image: driver
+    version: "580.65.06"
+  gds:
+    enabled: true
+    repository: nvcr.io/nvidia/cloud-native
+    image: nvidia-fs
+    version: "2.26.6"
+`
+	set, err := ExtractImageSetFromYAML([]byte(doc))
+	if err != nil {
+		t.Fatalf("ExtractImageSetFromYAML() error = %v", err)
+	}
+	if len(set.Drivers) != 2 {
+		t.Fatalf("drivers = %+v, want the driver and gds", set.Drivers)
+	}
+	for _, d := range set.Drivers {
+		if !d.Disabled {
+			t.Errorf("driver %s = %+v, want Disabled, since spec.driver inherits enabled: false", d.Site, d)
+		}
+	}
+}
+
 func TestExtractImageSetFromYAML_DriverUnderAliasKey(t *testing.T) {
 	doc := `apiVersion: nvidia.com/v1
 kind: ClusterPolicy
