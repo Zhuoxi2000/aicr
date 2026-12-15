@@ -26,8 +26,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
+	"k8s.io/kubernetes/third_party/forked/golang/expansion"
 
 	"aicr.run/pkg/errors"
 	"aicr.run/pkg/errors/errorstest"
@@ -1029,6 +1031,50 @@ spec:
 				t.Errorf("ExtractImagesFromYAML() = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+func TestEnvReferencesMatchesKubeletExpansion(t *testing.T) {
+	for _, v := range []string{
+		"", "$", "$$", "$(A)", "$$(A)", "$$$(A)", "$(A", "$(", "$()", "$(A))", "$($(A))", "$(A$(B)",
+		"x$(A)y$(B)z", "$(A)$(", "$(A)$(B", "$x$(A)", "é$(A)", "$é$(A)", "$$$$(A)$$", "a$", "$(A)$$(B)",
+	} {
+		var want, got []string
+		expansion.Expand(v, func(name string) string {
+			want = append(want, name)
+			return ""
+		})
+		envReferences(v, func(name string) { got = append(got, name) })
+		if !slices.Equal(got, want) {
+			t.Errorf("envReferences(%q) = %q, want %q as kubelet's expansion reads them", v, got, want)
+		}
+	}
+}
+
+func TestExtractImageSitesFromYAML_UnclosedEnvReferencesScanOnce(t *testing.T) {
+	doc := "image: example.com/op:1\nenv:\n" +
+		"  - {name: HELPER, value: example.com/helper:1}\n" +
+		"  - {name: NOTE, value: \"" + strings.Repeat("$(", 1<<19) + "\"}\n"
+	var sites map[string]string
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sites, err = ExtractImageSitesFromYAML([]byte(doc))
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ExtractImageSitesFromYAML() did not finish in 10s, so it rescans the unclosed references")
+	}
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	if want := map[string]string{
+		"document:image":       "example.com/op:1",
+		"document:env[HELPER]": "example.com/helper:1",
+	}; !maps.Equal(sites, want) {
+		t.Errorf("sites = %v, want %v", sites, want)
 	}
 }
 

@@ -36,7 +36,6 @@ import (
 	"github.com/opencontainers/go-digest"
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/kubernetes/third_party/forked/golang/expansion"
 
 	"aicr.run/pkg/defaults"
 	"aicr.run/pkg/errors"
@@ -1584,6 +1583,9 @@ func containerValueImages(n *yaml.Node, x *extraction) ([]passedImage, error) {
 			}
 		}
 	}
+	if !slices.ContainsFunc(env, func(e envEntry) bool { return isPassedImage(e.Value) }) {
+		env = nil
+	}
 	names := map[string]int{}
 	shadowed := envShadowed(env)
 	for j, e := range env {
@@ -1687,12 +1689,31 @@ func envShadowed(env []envEntry) []bool {
 		if e.ValueFrom == nil {
 			replaced[e.Name] = true
 		}
-		expansion.Expand(e.Value, func(name string) string {
-			replaced[name] = false
-			return ""
-		})
+		envReferences(e.Value, func(name string) { replaced[name] = false })
 	}
 	return shadowed
+}
+
+// envReferences calls read with the name of each $(name) reference in v, as
+// kubelet's expansion finds them, where $$ is an escaped $. It reads v once.
+// A $( with no ) after it ends the scan, since no later $( can close either.
+func envReferences(v string, read func(string)) {
+	for i := 0; i+1 < len(v); i++ {
+		if v[i] != '$' {
+			continue
+		}
+		switch v[i+1] {
+		case '$':
+			i++
+		case '(':
+			end := strings.IndexByte(v[i+2:], ')')
+			if end < 0 {
+				return
+			}
+			read(v[i+2 : i+2+end])
+			i += 2 + end
+		}
+	}
 }
 
 // containerFields holds the value nodes of the members containerValueImages
