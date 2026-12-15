@@ -2389,6 +2389,49 @@ func TestExtractImageSitesFromYAML_MergedKeyOverriddenByOwnKey(t *testing.T) {
 			if want := map[string]string{"document:containers[m].image": tt.want}; !maps.Equal(sites, want) {
 				t.Errorf("sites = %v, want %v", sites, want)
 			}
+			set, err := ExtractImageSetFromYAML([]byte(tt.doc))
+			if err != nil || !slices.Equal(set.Images, []string{tt.want}) {
+				t.Errorf("ExtractImageSetFromYAML() = %v, %v, want only %s", set.Images, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestExtractImageSitesFromYAML_MergeExpansionCountsAsAliasVisits(t *testing.T) {
+	inline := func(base string) string {
+		var b strings.Builder
+		b.WriteString("base: &base\n" + base + "items:\n")
+		for range 100 {
+			b.WriteString("  - {<<: *base}\n")
+		}
+		return b.String()
+	}
+	var keys, deep strings.Builder
+	for i := range 20 {
+		fmt.Fprintf(&keys, "  k%d: v\n", i)
+	}
+	deep.WriteString("  spec:\n")
+	for i := range 50 {
+		fmt.Fprintf(&deep, "    k%d: v\n", i)
+	}
+	for _, tt := range []struct {
+		name       string
+		doc        string
+		aliasLimit int64
+	}{
+		{"each inherited key is charged", inline(keys.String()), 3000},
+		{"an inherited value is walked as through an alias", inline(deep.String()), 1000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			budget := &siteBudget{limit: 1 << 20, aliasLimit: tt.aliasLimit}
+			_, sites, _, err := extractImages([]byte(tt.doc), budget, false)
+			errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, fmt.Sprintf("visits more than %d", tt.aliasLimit))
+			if sites != nil {
+				t.Errorf("sites = %d entries, want nil with the error", len(sites))
+			}
+			if _, err := ExtractImageSetFromYAML([]byte(tt.doc)); err != nil {
+				t.Errorf("ExtractImageSetFromYAML() error = %v, want none, as it keeps no budget", err)
+			}
 		})
 	}
 }

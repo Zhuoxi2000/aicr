@@ -790,11 +790,12 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 		x.walking[n] = true
 		defer delete(x.walking, n)
 	}
-	if n.Kind == yaml.MappingNode && x.sites != nil {
-		n = mergedMapping(n)
-	}
 	switch n.Kind {
 	case yaml.MappingNode:
+		content, own, err := x.effectiveContent(n)
+		if err != nil {
+			return err
+		}
 		// First pass: collect sibling scalars for `image`, `repository`,
 		// `version`, and `containerSHA` so we can recognize the CRD-style
 		// pattern used by NicClusterPolicy, Skyhook, and similar operators
@@ -810,8 +811,8 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 			verNode, shaNode                            *yaml.Node
 			imgMappings, imgMappingKeys                 []*yaml.Node
 		)
-		for i := 0; i+1 < len(n.Content); i += 2 {
-			k, v := n.Content[i], n.Content[i+1]
+		for i := 0; i+1 < len(content); i += 2 {
+			k, v := content[i], content[i+1]
 			target := dealias(v)
 			if isStructuredImageKey(k.Value) && target.Kind == yaml.MappingNode {
 				imgMappings = append(imgMappings, target)
@@ -865,8 +866,8 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 
 		// Second pass: recurse into every value to catch image references
 		// nested deeper in the document.
-		for i := 0; i+1 < len(n.Content); i += 2 {
-			if err := walkMapValue(n.Content[i], n.Content[i+1], x); err != nil {
+		for i := 0; i+1 < len(content); i += 2 {
+			if err := x.walkMapValue(content[i], content[i+1], i >= own); err != nil {
 				return err
 			}
 		}
@@ -936,22 +937,24 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 	return nil
 }
 
-// mergedMapping returns mapping n as Kubernetes reads it once its YAML merge
-// keys apply, or n itself when it has none. It holds n's own keys, then each
-// key of its merge targets that no earlier key set, an earlier target winning
-// over a later one, so a key is walked once and an overridden value not at
-// all. A merge target already being merged is skipped, which ends a cycle.
-func mergedMapping(n *yaml.Node) *yaml.Node {
+// effectiveContent returns the key and value nodes of mapping n as
+// Kubernetes reads it once its YAML merge keys apply, and how many of them
+// are n's own. n's own keys come first, then each key of its merge targets
+// that no earlier key set, an earlier target winning over a later one, so a
+// key is walked once and an overridden value not at all. A merge target
+// already being merged is skipped, which ends a cycle. With a budget, each
+// inherited key counts as a node walked through an alias before it is added.
+func (x *extraction) effectiveContent(n *yaml.Node) ([]*yaml.Node, int, error) {
 	if !slices.ContainsFunc(n.Content, func(k *yaml.Node) bool { return dealias(k).ShortTag() == yamlMergeTag }) {
-		return n
+		return n.Content, len(n.Content), nil
 	}
-	out := &yaml.Node{Kind: yaml.MappingNode, Tag: n.Tag, Line: n.Line, Column: n.Column}
+	var content []*yaml.Node
 	set := map[string]bool{}
 	merging := map[*yaml.Node]bool{}
-	var merge func(m *yaml.Node, own bool)
-	merge = func(m *yaml.Node, own bool) {
+	var merge func(m *yaml.Node, own bool) error
+	merge = func(m *yaml.Node, own bool) error {
 		if m = dealias(m); m.Kind != yaml.MappingNode || merging[m] {
-			return
+			return nil
 		}
 		merging[m] = true
 		var targets []*yaml.Node
@@ -965,34 +968,43 @@ func mergedMapping(n *yaml.Node) *yaml.Node {
 					targets = append(targets, t)
 				}
 			case own || !set[k.Value]:
+				if !own && x.budget != nil {
+					x.budget.aliasVisits++
+					if x.budget.exceeded() {
+						return x.budget.err()
+					}
+				}
 				set[k.Value] = true
-				out.Content = append(out.Content, m.Content[i], m.Content[i+1])
+				content = append(content, m.Content[i], m.Content[i+1])
 			}
 		}
 		for _, t := range targets {
-			merge(t, false)
-		}
-	}
-	merge(n, true)
-	return out
-}
-
-// walkMapValue walks value v of mapping key k. The targets of a YAML merge
-// key are walked in turn. Only the image set walk meets one, since a site walk
-// reads each mapping through mergedMapping. Any other key names the path by
-// the key it resolves to, as YAML reads it, not by an alias's anchor name.
-func walkMapValue(k, v *yaml.Node, x *extraction) error {
-	if dealias(k).ShortTag() == yamlMergeTag {
-		targets := []*yaml.Node{v}
-		if t := dealias(v); t.Kind == yaml.SequenceNode {
-			targets = t.Content
-		}
-		for _, t := range targets {
-			if err := walkForImages(t, k.Value, x); err != nil {
+			if err := merge(t, false); err != nil {
 				return err
 			}
 		}
 		return nil
+	}
+	if err := merge(n, true); err != nil {
+		return nil, 0, err
+	}
+	own := 0
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if dealias(n.Content[i]).ShortTag() != yamlMergeTag {
+			own += 2
+		}
+	}
+	return content, own, nil
+}
+
+// walkMapValue walks value v of mapping key k, naming the path by the key it
+// resolves to, as YAML reads it, not by an alias's anchor name. An inherited
+// value, one a merge key brings in, is walked as through an alias, so the
+// budget counts each walk of it.
+func (x *extraction) walkMapValue(k, v *yaml.Node, inherited bool) error {
+	if inherited && x.budget != nil {
+		x.budget.aliasDepth++
+		defer func() { x.budget.aliasDepth-- }()
 	}
 	pop := x.push(pathKey(dealias(k).Value), "")
 	defer pop()
