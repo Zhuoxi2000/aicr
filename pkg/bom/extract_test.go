@@ -2204,6 +2204,60 @@ items:
 			wantLists: map[string][]string{},
 		},
 		{
+			name:      "merge inside a structured descriptor applies in place",
+			doc:       "spec:\n  image: {repository: example.com/a, tag: v1, <<: {tag: v2}}\n",
+			wantSites: map[string]string{"document:spec.image": "example.com/a:v2"},
+			wantLists: map[string][]string{},
+		},
+		{
+			name:      "merged null containerSHA is absent",
+			doc:       "spec:\n  image: example.com/a:1\n  <<: {containerSHA: null}\n",
+			wantSites: map[string]string{"document:spec.image": "example.com/a:1"},
+			wantLists: map[string][]string{},
+		},
+		{
+			name: "only the List envelope's own items are promoted",
+			doc: `apiVersion: v1
+kind: PodList
+items: &it
+  - {apiVersion: v1, kind: Pod, metadata: {name: p}, image: example.com/a:1}
+other: *it
+`,
+			wantSites: map[string]string{
+				"v1 Pod p:image": "example.com/a:1",
+				`v1 PodList:other[object="v1 Pod p"].image`: "example.com/a:1",
+			},
+			wantLists: map[string][]string{},
+		},
+		{
+			name: "merge inside an env entry applies in place",
+			doc: `containers:
+  - name: m
+    image: example.com/m:1
+    env: [{name: HELPER, value: example.com/a:1, <<: {value: example.com/b:1}}]
+`,
+			wantSites: map[string]string{
+				"document:containers[m].image":       "example.com/m:1",
+				"document:containers[m].env[HELPER]": "example.com/b:1",
+			},
+			wantLists: map[string][]string{},
+		},
+		{
+			name: "null env entry is skipped",
+			doc: `containers:
+  - name: m
+    image: example.com/m:1
+    env: [{value: example.com/helper:1}, null]
+`,
+			wantSites: map[string]string{
+				"document:containers[m].image":  "example.com/m:1",
+				"document:containers[m].env[0]": "example.com/helper:1",
+			},
+			wantLists: map[string][]string{
+				"document:containers[m].env[0]": {"document:containers[m].env"},
+			},
+		},
+		{
 			name: "alias key names the path by the key it resolves to",
 			doc: `names: [&slot worker]
 spec:
@@ -2611,6 +2665,65 @@ func TestExtractImageSetFromYAML_InheritedDisabledDriverDisablesSidecars(t *test
 				}
 			}
 		})
+	}
+}
+
+func TestExtractImageSitesFromYAML_EmptyMergeTargetsCountAsAliasVisits(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("m0: &m0 {}\n")
+	for i := 1; i <= 12; i++ {
+		fmt.Fprintf(&b, "m%d: &m%d {<<: [*m%d, *m%d]}\n", i, i, i-1, i-1)
+	}
+	b.WriteString("use: {<<: *m12, image: example.com/a:1}\n")
+	_, sites, _, err := extractImages([]byte(b.String()), &siteBudget{limit: 1 << 20, aliasLimit: 1000}, false)
+	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "visits more than 1000")
+	if sites != nil {
+		t.Errorf("sites = %d entries, want nil with the error", len(sites))
+	}
+	if set, err := ExtractImageSetFromYAML([]byte(b.String())); err != nil || len(set.Images) != 1 {
+		t.Errorf("ExtractImageSetFromYAML() = %v, %v, want one image and no error, as it keeps no budget", set.Images, err)
+	}
+}
+
+func TestExtractImageSetFromYAML_InheritedKindDispatchesDrivers(t *testing.T) {
+	doc := `<<: {apiVersion: nvidia.com/v1, kind: ClusterPolicy}
+metadata: {name: c}
+spec:
+  driver: {enabled: false, repository: nvcr.io/nvidia, image: driver, version: "580.65.06"}
+`
+	set, err := ExtractImageSetFromYAML([]byte(doc))
+	if err != nil {
+		t.Fatalf("ExtractImageSetFromYAML() error = %v", err)
+	}
+	if len(set.Drivers) != 1 || len(set.Images) != 0 || !set.Drivers[0].Disabled {
+		t.Errorf("drivers = %+v, images = %v, want one disabled driver and no images", set.Drivers, set.Images)
+	}
+}
+
+func TestExtractImageSetFromYAML_AliasedDriverFlagKey(t *testing.T) {
+	doc := `apiVersion: nvidia.com/v1
+kind: ClusterPolicy
+metadata: {name: c}
+keys: [&en enabled]
+spec:
+  driver: {repository: nvcr.io/nvidia, image: driver, version: "580.65.06"}
+  gds:
+    <<:
+      *en : false
+    repository: nvcr.io/nvidia/cloud-native
+    image: nvidia-fs
+    version: "2.26.6"
+`
+	set, err := ExtractImageSetFromYAML([]byte(doc))
+	if err != nil {
+		t.Fatalf("ExtractImageSetFromYAML() error = %v", err)
+	}
+	disabled := map[string]bool{}
+	for _, d := range set.Drivers {
+		disabled[d.Site] = d.Disabled
+	}
+	if want := map[string]bool{"driver": false, "gds": true}; !maps.Equal(disabled, want) {
+		t.Errorf("disabled by site = %v, want %v", disabled, want)
 	}
 }
 

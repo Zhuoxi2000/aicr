@@ -299,13 +299,13 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 		}
 	}
 	err := EachYAMLDocument(data, func(node *yaml.Node) error {
-		x.kind = documentKind(node)
+		var root *yaml.Node
+		if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
+			root = node.Content[0]
+		}
+		x.kind = x.memberScalar(root, "kind")
 		x.driverOff = x.kind == kindClusterPolicy && x.clusterPolicyDriverOff(node)
 		if x.sites != nil {
-			var root *yaml.Node
-			if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
-				root = node.Content[0]
-			}
 			site, group := x.objectSite(root)
 			x.path, x.pathGroups = []string{site}, []string{group}
 			x.listItems = nil
@@ -499,7 +499,11 @@ func (x *extraction) add(img, leaf string) {
 // error, or the budget's error as soon as a site takes x past its budget.
 func (x *extraction) addMappings(mappings, keys []*yaml.Node) error {
 	for i, m := range mappings {
-		mapped, err := imageReferenceFromMapping(m)
+		effective, err := x.effectiveMapping(m)
+		if err != nil {
+			return err
+		}
+		mapped, err := imageReferenceFromMapping(effective)
 		if err != nil {
 			return err
 		}
@@ -704,14 +708,6 @@ func (x *extraction) addDriver(d DriverImage) {
 	}
 }
 
-// documentKind returns the `kind` scalar of a document's root mapping, or "".
-func documentKind(doc *yaml.Node) string {
-	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
-		return ""
-	}
-	return mappingScalar(doc.Content[0], "kind")
-}
-
 // mappingValue returns the value node of key in mapping n, following an
 // alias, or nil.
 func mappingValue(n *yaml.Node, key string) *yaml.Node {
@@ -829,7 +825,9 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 				imgMappingKeys = append(imgMappingKeys, k)
 				continue
 			}
-			if target.Kind != yaml.ScalarNode {
+			// A YAML null is an absent field, while the quoted string "null"
+			// is still a value.
+			if target.Kind != yaml.ScalarNode || target.Tag == yamlNullTag {
 				continue
 			}
 			switch key {
@@ -942,13 +940,33 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 	return nil
 }
 
-// entriesNode returns a mapping node holding entries in order.
+// entriesNode returns a mapping node holding entries in order, each key the
+// node it resolves to, so a lookup by key text finds an aliased key.
 func entriesNode(entries []mapEntry) *yaml.Node {
 	n := &yaml.Node{Kind: yaml.MappingNode, Content: make([]*yaml.Node, 0, 2*len(entries))}
 	for _, e := range entries {
-		n.Content = append(n.Content, e.k, e.v)
+		n.Content = append(n.Content, dealias(e.k), e.v)
 	}
 	return n
+}
+
+// effectiveMapping returns mapping n as Kubernetes reads it once its YAML
+// merge keys apply, or n itself when it has none. It returns the budget's
+// error once reading the merges takes x past its budget.
+func (x *extraction) effectiveMapping(n *yaml.Node) (*yaml.Node, error) {
+	if !hasMergeKey(n) {
+		return n, nil
+	}
+	entries, err := x.effectiveContent(n)
+	if err != nil {
+		return nil, err
+	}
+	return entriesNode(entries), nil
+}
+
+// hasMergeKey reports whether mapping n has a YAML merge key.
+func hasMergeKey(n *yaml.Node) bool {
+	return slices.ContainsFunc(n.Content, func(k *yaml.Node) bool { return dealias(k).ShortTag() == yamlMergeTag })
 }
 
 // mapEntry is one key and value of a mapping as Kubernetes reads it, with
@@ -965,7 +983,7 @@ type mapEntry struct {
 // With a budget, each inherited key counts as an alias visit, and
 // effectiveContent returns the budget's error once x is past its budget.
 func (x *extraction) effectiveContent(n *yaml.Node) ([]mapEntry, error) {
-	if !slices.ContainsFunc(n.Content, func(k *yaml.Node) bool { return dealias(k).ShortTag() == yamlMergeTag }) {
+	if !hasMergeKey(n) {
 		entries := make([]mapEntry, 0, len(n.Content)/2)
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			entries = append(entries, mapEntry{k: n.Content[i], v: n.Content[i+1]})
@@ -980,6 +998,12 @@ func (x *extraction) effectiveContent(n *yaml.Node) ([]mapEntry, error) {
 		// A target already being applied is skipped, which ends a cycle.
 		if m = dealias(m); m.Kind != yaml.MappingNode || merging[m] {
 			return nil
+		}
+		if inherited && x.budget != nil {
+			x.budget.aliasVisits++
+			if x.budget.exceeded() {
+				return x.budget.err()
+			}
 		}
 		merging[m] = true
 		defer delete(merging, m)
@@ -1050,7 +1074,7 @@ func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 	for i, c := range n.Content {
 		pop := func() {}
 		switch {
-		case x.sites != nil && n == x.listItems && x.isObject(c):
+		case x.sites != nil && n == x.listItems && len(x.path) == 2 && x.path[1] == "items" && x.isObject(c):
 			path, groups := x.path, x.pathGroups
 			site, group := x.objectSite(c)
 			x.path, x.pathGroups = []string{site}, []string{group}
@@ -1489,9 +1513,9 @@ func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
 	if f.image.Decode(&image) != nil || image == "" {
 		return nil
 	}
-	args, argsAt := decodeElements[string](f.args, yaml.ScalarNode)
-	command, commandAt := decodeElements[string](f.command, yaml.ScalarNode)
-	env, envAt := decodeElements[envEntry](f.env, yaml.MappingNode)
+	args, argsAt := decodeElements[string](f.args, yaml.ScalarNode, nil)
+	command, commandAt := decodeElements[string](f.command, yaml.ScalarNode, nil)
+	env, envAt := decodeElements[envEntry](f.env, yaml.MappingNode, x.effectiveMapping)
 	var out []passedImage
 	for _, field := range []struct {
 		name   string
@@ -1538,12 +1562,16 @@ func containerValueImages(n *yaml.Node, x *extraction) []passedImage {
 }
 
 // decodeElements decodes each element of sequence n into a T and returns the
-// values with their indexes in n. An element of kind is kept even when one of
-// its members does not decode, so an env entry with a malformed name still
-// yields its value. An element of another kind, such as a mapping in a list
-// of strings, is skipped, and the elements after it keep their own indexes. A
+// values with their indexes in n. An element of another kind than kind, such
+// as a mapping in a list of strings or a null in a list of env entries, is
+// skipped, and the elements after it keep their own indexes. When resolve is
+// set, each element is decoded from what resolve returns for it, and one it
+// fails on is skipped. An element is kept even when one of its members does
+// not decode, so an env entry with a malformed name still yields its value. A
 // nil n or one that is not a sequence decodes to none.
-func decodeElements[T any](n *yaml.Node, kind yaml.Kind) ([]T, []int) {
+func decodeElements[T any](n *yaml.Node, kind yaml.Kind,
+	resolve func(*yaml.Node) (*yaml.Node, error)) ([]T, []int) {
+
 	if n == nil {
 		return nil, nil
 	}
@@ -1553,9 +1581,18 @@ func decodeElements[T any](n *yaml.Node, kind yaml.Kind) ([]T, []int) {
 	values := make([]T, 0, len(n.Content))
 	at := make([]int, 0, len(n.Content))
 	for i, c := range n.Content {
+		if c = dealias(c); c.Kind != kind {
+			continue
+		}
+		if resolve != nil {
+			var err error
+			if c, err = resolve(c); err != nil {
+				continue
+			}
+		}
 		var v T
 		var typeErr *yaml.TypeError
-		if err := c.Decode(&v); err != nil && (dealias(c).Kind != kind || !stderrors.As(err, &typeErr)) {
+		if err := c.Decode(&v); err != nil && !stderrors.As(err, &typeErr) {
 			continue
 		}
 		values = append(values, v)
