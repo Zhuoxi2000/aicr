@@ -812,9 +812,11 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 			imgMappings, imgMappingKeys                 []*yaml.Node
 		)
 		for i := 0; i+1 < len(content); i += 2 {
+			// A key is read as the text it resolves to, as YAML and merge
+			// precedence read it, not by an alias's anchor name.
 			k, v := content[i], content[i+1]
-			target := dealias(v)
-			if isStructuredImageKey(k.Value) && target.Kind == yaml.MappingNode {
+			key, target := dealias(k).Value, dealias(v)
+			if isStructuredImageKey(key) && target.Kind == yaml.MappingNode {
 				imgMappings = append(imgMappings, target)
 				imgMappingKeys = append(imgMappingKeys, k)
 				continue
@@ -822,7 +824,7 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 			if target.Kind != yaml.ScalarNode {
 				continue
 			}
-			switch k.Value {
+			switch key {
 			case imageKey:
 				imgScalar = strings.TrimSpace(target.Value)
 			case imageRepositoryKey:
@@ -854,7 +856,8 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 			}
 			if isLikelyImage(withDigest) {
 				if driverKind, site, ok := driverKindFor(x.kind, parentKey); ok {
-					x.addDriver(newDriverImage(driverKind, site, withDigest, n, x.driverOff))
+					effective := &yaml.Node{Kind: yaml.MappingNode, Content: content}
+					x.addDriver(newDriverImage(driverKind, site, withDigest, effective, x.driverOff))
 				} else {
 					x.add(withDigest, imageKey)
 				}
@@ -1006,9 +1009,10 @@ func (x *extraction) walkMapValue(k, v *yaml.Node, inherited bool) error {
 		x.budget.aliasDepth++
 		defer func() { x.budget.aliasDepth-- }()
 	}
-	pop := x.push(pathKey(dealias(k).Value), "")
+	key := dealias(k).Value
+	pop := x.push(pathKey(key), "")
 	defer pop()
-	return walkForImages(v, k.Value, x)
+	return walkForImages(v, key, x)
 }
 
 // walkSequence walks each element of list n, naming it in the path by

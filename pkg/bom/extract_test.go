@@ -2213,12 +2213,23 @@ containers:
 			},
 		},
 		{
-			name: "descriptor under an alias key anchored as image",
-			doc: `keys: [&image img]
+			name: "descriptor under an alias key that resolves to image",
+			doc: `keys: [&k image]
 spec:
-  *image : {repository: example.com/a, tag: "1"}
+  *k : {repository: example.com/a, tag: "1"}
 `,
-			wantSites: map[string]string{"document:spec.img": "example.com/a:1"},
+			wantSites: map[string]string{"document:spec.image": "example.com/a:1"},
+			wantLists: map[string][]string{},
+		},
+		{
+			name: "alias key that resolves to image overrides a merged image",
+			doc: `keys: [&k image]
+containers:
+  - name: m
+    <<: {image: example.com/a:1}
+    *k : example.com/b:1
+`,
+			wantSites: map[string]string{"document:containers[m].image": "example.com/b:1"},
 			wantLists: map[string][]string{},
 		},
 		{
@@ -2433,6 +2444,46 @@ func TestExtractImageSitesFromYAML_MergeExpansionCountsAsAliasVisits(t *testing.
 				t.Errorf("ExtractImageSetFromYAML() error = %v, want none, as it keeps no budget", err)
 			}
 		})
+	}
+}
+
+func TestExtractImageSetFromYAML_InheritedDriverFlags(t *testing.T) {
+	doc := `apiVersion: nvidia.com/v1
+kind: ClusterPolicy
+metadata: {name: c}
+spec:
+  driver:
+    <<: {enabled: false, usePrecompiled: true}
+    repository: nvcr.io/nvidia
+    image: driver
+    version: "580.65.06"
+`
+	set, err := ExtractImageSetFromYAML([]byte(doc))
+	if err != nil {
+		t.Fatalf("ExtractImageSetFromYAML() error = %v", err)
+	}
+	if len(set.Drivers) != 1 {
+		t.Fatalf("drivers = %+v, want one", set.Drivers)
+	}
+	if d := set.Drivers[0]; !d.Disabled || !d.Precompiled {
+		t.Errorf("driver = %+v, want Disabled and Precompiled from the merged flags", d)
+	}
+}
+
+func TestExtractImageSetFromYAML_DriverUnderAliasKey(t *testing.T) {
+	doc := `apiVersion: nvidia.com/v1
+kind: ClusterPolicy
+metadata: {name: c}
+keys: [&d driver]
+spec:
+  *d : {repository: nvcr.io/nvidia, image: driver, version: "580.65.06"}
+`
+	set, err := ExtractImageSetFromYAML([]byte(doc))
+	if err != nil {
+		t.Fatalf("ExtractImageSetFromYAML() error = %v", err)
+	}
+	if len(set.Drivers) != 1 || len(set.Images) != 0 {
+		t.Errorf("drivers = %+v, images = %v, want one driver and no images", set.Drivers, set.Images)
 	}
 }
 
