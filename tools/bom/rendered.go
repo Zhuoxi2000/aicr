@@ -65,7 +65,7 @@ import (
 // It returns nil when c has no images.yaml or the entry has no rendered list.
 // It returns the errors loading and ChartFor return, the error of a probe
 // render that times out or is canceled, and an ErrCodeInvalidRequest error
-// naming every mismatch.
+// naming the first maxProbeProblems mismatches and counting the rest.
 func verifyRenderedPins(ctx context.Context, repoRoot string, c component, r helm.Renderer,
 	defaultRender []byte) error {
 

@@ -217,9 +217,9 @@ func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
 // named as a document of its own. An image passed in an args or command
 // element as --flag=image is named by its flag, and any other such element by
 // its index. One template rendered with different values gives the same
-// sites, so two renders can be compared value by value. It returns
-// ErrCodeInvalidRequest when the sites and images it keeps exceed
-// defaults.MaxImageSiteBytes, or the nodes it walks through YAML aliases and
+// sites when the values change no part of a site, such as a name, so two
+// renders can be compared value by value. It returns ErrCodeInvalidRequest
+// when the sites, images and keys it keeps exceed defaults.MaxImageSiteBytes, or the nodes it walks through YAML aliases and
 // merge keys exceed defaults.MaxImageSiteAliasVisits.
 func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
 	_, sites, _, err := extractImages(data, newSiteBudget(), false)
@@ -242,9 +242,10 @@ func ExtractImageSitesWithListsFromYAML(data []byte) (map[string]string, map[str
 }
 
 // siteBudget counts, for an extraction and the extractions of its embedded
-// documents, the bytes of the sites and images they keep against limit, and
-// the nodes they walk through a YAML alias or merge key against aliasLimit.
-// aliasDepth is the number of aliases and inherited values the walk is inside.
+// documents, the bytes of the sites, images and keys they keep against limit,
+// and the nodes they walk through a YAML alias or merge key against
+// aliasLimit. aliasDepth is the number of aliases and inherited values the
+// walk is inside.
 type siteBudget struct {
 	used, limit                         int64
 	aliasVisits, aliasLimit, aliasDepth int64
@@ -266,9 +267,9 @@ func (b *siteBudget) err() error {
 			"nodes through YAML aliases and merge keys. Each is walked at each place it is used, so nested "+
 			"aliases and merges can expand a render far past its size", b.aliasLimit))
 	}
-	return errors.New(errors.ErrCodeInvalidRequest, fmt.Sprintf("image sites exceed %d bytes. A YAML alias is "+
-		"walked at each place it is used, so nested aliases can expand a render into more sites than it has bytes",
-		b.limit))
+	return errors.New(errors.ErrCodeInvalidRequest, fmt.Sprintf("image sites exceed %d bytes, counting the keys "+
+		"that name documents and list elements. A YAML alias is walked at each place it is used, so nested "+
+		"aliases can expand a render into more sites and keys than it has bytes", b.limit))
 }
 
 // extractImages walks data for ExtractImageSetFromYAML and, when budget is
@@ -570,7 +571,7 @@ func (x *extraction) addPassed(n *yaml.Node) error {
 func (x *extraction) record(site, img string, entries []listEntry) {
 	key, group := x.claim(x.siteKeys, "sites", site, func() string { return site })
 	x.sites[key] = img
-	x.budget.used += int64(len(key) + len(img))
+	x.budget.used += int64(len(img))
 	if x.lists != nil {
 		x.pending[key] = append(entries, listEntry{group: group})
 		x.budget.used += int64(len(entries)+1) * listEntrySize
@@ -598,12 +599,14 @@ type claimGroup struct {
 	count int
 }
 
-// claim claims base from keys and, when x keeps lists, counts the claim in
-// the group of kind and base, whose label is made by label the first time.
-// It returns the key and the group's token, which is empty when x keeps no
-// lists.
+// claim claims base from keys, charging the key to the budget, and, when x
+// keeps lists, counts the claim in the group of kind and base, whose label is
+// made by label the first time. It returns the key and the group's token,
+// which is empty when x keeps no lists.
 func (x *extraction) claim(keys *keySet, kind, base string, label func() string) (string, string) {
-	return keys.claim(base), x.countGroup(kind, base, label)
+	key := keys.claim(base)
+	x.budget.used += int64(len(key))
+	return key, x.countGroup(kind, base, label)
 }
 
 // countGroup counts one member in the group of kind and base, whose label is

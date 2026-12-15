@@ -2890,6 +2890,58 @@ func TestExtractImageSitesFromYAML_IgnoredEmbeddedDocumentReleasesBytes(t *testi
 	}
 }
 
+func TestExtractImageSitesFromYAML_ClaimedKeysCountTowardBytes(t *testing.T) {
+	doc := "e: &e {name: " + strings.Repeat("n", 1<<10) + "}\nl: [" +
+		strings.TrimSuffix(strings.Repeat("*e, ", 200), ", ") + "]\n"
+	_, sites, _, err := extractImages([]byte(doc), &siteBudget{limit: 1 << 16, aliasLimit: 1 << 20}, false)
+	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "image sites exceed")
+	if sites != nil {
+		t.Errorf("sites = %d entries, want nil with the error", len(sites))
+	}
+}
+
+func TestExtractImagesFromYAML_SequenceAliasCycle(t *testing.T) {
+	doc := []byte("l: &l [{image: example.com/a:1}, *l]\n")
+	sites, err := ExtractImageSitesFromYAML(doc)
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	if want := map[string]string{"document:l[0].image": "example.com/a:1"}; !maps.Equal(sites, want) {
+		t.Errorf("sites = %v, want %v", sites, want)
+	}
+	set, err := ExtractImageSetFromYAML(doc)
+	if err != nil || !slices.Equal(set.Images, []string{"example.com/a:1"}) {
+		t.Errorf("ExtractImageSetFromYAML() = %v, %v, want example.com/a:1 and no error", set.Images, err)
+	}
+}
+
+func TestExtractImageSitesFromYAML_OwnKeyAfterMergeWins(t *testing.T) {
+	sites, err := ExtractImageSitesFromYAML([]byte("<<: {kind: B}\nkind: A\nmetadata: {name: n}\nimage: example.com/a:1\n"))
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	if want := map[string]string{"A n:image": "example.com/a:1"}; !maps.Equal(sites, want) {
+		t.Errorf("sites = %v, want %v", sites, want)
+	}
+}
+
+func TestExtractImageSitesFromYAML_NestedItemsKeepTheirPath(t *testing.T) {
+	doc := `apiVersion: v1
+kind: List
+items: []
+other:
+  items:
+    - {apiVersion: v1, kind: Pod, metadata: {name: p}, image: example.com/a:1}
+`
+	sites, err := ExtractImageSitesFromYAML([]byte(doc))
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	if want := map[string]string{`v1 List:other.items[object="v1 Pod p"].image`: "example.com/a:1"}; !maps.Equal(sites, want) {
+		t.Errorf("sites = %v, want %v", sites, want)
+	}
+}
+
 func TestExtractImageSitesFromYAML_SelfMergingDocument(t *testing.T) {
 	doc := []byte("&self\nkind: Job\nmetadata: {name: j}\n<<: *self\nimage: example.com/a:1\n")
 	sites, err := ExtractImageSitesFromYAML(doc)
@@ -2918,7 +2970,9 @@ func TestExtractImageSitesFromYAML_EarlierMergeTargetWins(t *testing.T) {
 func TestExtractImageSitesFromYAML_BudgetCountsSitesListsAndGroups(t *testing.T) {
 	doc := []byte("containers:\n  - image: example.com/a:1\n")
 	site, image, list := "document:containers[0].image", "example.com/a:1", "document:containers"
-	sitesOnly := int64(len(site) + len(image))
+	// The document's key, the list element's key and the site's key are each
+	// charged once, with the image.
+	sitesOnly := int64(len("document") + len("[0]") + len(site) + len(image))
 	groups := len("documents\x00document") + len(`documents "document"`) +
 		len(list+"\x00[0]") + len("document:containers[0]") +
 		len("sites\x00"+site) + len(site)
