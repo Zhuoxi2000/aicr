@@ -2150,6 +2150,23 @@ containers:
 			wantLists: map[string][]string{},
 		},
 		{
+			name: "passed images a container inherits through a merge are sited once",
+			doc: `base: &base
+  image: example.com/m:1
+  args: ["--helper=example.com/h:1"]
+containers:
+  - name: m
+    <<: *base
+`,
+			wantSites: map[string]string{
+				"document:base.image":                   "example.com/m:1",
+				"document:base.args[--helper]":          "example.com/h:1",
+				"document:containers[m].image":          "example.com/m:1",
+				"document:containers[m].args[--helper]": "example.com/h:1",
+			},
+			wantLists: map[string][]string{},
+		},
+		{
 			name: "alias key names the path by the key it resolves to",
 			doc: `names: [&slot worker]
 spec:
@@ -2353,6 +2370,26 @@ func TestExtractImageSitesFromYAML_SiteBudgetDuringDescriptors(t *testing.T) {
 	}
 	if budget.used > budget.limit+5000 {
 		t.Errorf("kept %d bytes, want the walk to stop within one site of the %d byte limit", budget.used, budget.limit)
+	}
+}
+
+func TestExtractImageSitesFromYAML_MergedKeyOverriddenByOwnKey(t *testing.T) {
+	digest := "example.com/a@sha256:" + strings.Repeat("a", 64)
+	for _, tt := range []struct {
+		name, doc, want string
+	}{
+		{"image only through a merge", "containers:\n  - name: m\n    <<: {image: example.com/a:1}\n", "example.com/a:1"},
+		{"own image beside the merge", "containers:\n  - name: m\n    <<: {image: example.com/a:1}\n    image: " + digest + "\n", digest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sites, err := ExtractImageSitesFromYAML([]byte(tt.doc))
+			if err != nil {
+				t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+			}
+			if want := map[string]string{"document:containers[m].image": tt.want}; !maps.Equal(sites, want) {
+				t.Errorf("sites = %v, want %v", sites, want)
+			}
+		})
 	}
 }
 

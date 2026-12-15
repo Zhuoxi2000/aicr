@@ -790,6 +790,9 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 		x.walking[n] = true
 		defer delete(x.walking, n)
 	}
+	if n.Kind == yaml.MappingNode && x.sites != nil {
+		n = mergedMapping(n)
+	}
 	switch n.Kind {
 	case yaml.MappingNode:
 		// First pass: collect sibling scalars for `image`, `repository`,
@@ -933,10 +936,51 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 	return nil
 }
 
+// mergedMapping returns mapping n as Kubernetes reads it once its YAML merge
+// keys apply, or n itself when it has none. It holds n's own keys, then each
+// key of its merge targets that no earlier key set, an earlier target winning
+// over a later one, so a key is walked once and an overridden value not at
+// all. A merge target already being merged is skipped, which ends a cycle.
+func mergedMapping(n *yaml.Node) *yaml.Node {
+	if !slices.ContainsFunc(n.Content, func(k *yaml.Node) bool { return dealias(k).ShortTag() == yamlMergeTag }) {
+		return n
+	}
+	out := &yaml.Node{Kind: yaml.MappingNode, Tag: n.Tag, Line: n.Line, Column: n.Column}
+	set := map[string]bool{}
+	merging := map[*yaml.Node]bool{}
+	var merge func(m *yaml.Node, own bool)
+	merge = func(m *yaml.Node, own bool) {
+		if m = dealias(m); m.Kind != yaml.MappingNode || merging[m] {
+			return
+		}
+		merging[m] = true
+		var targets []*yaml.Node
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			k := dealias(m.Content[i])
+			switch {
+			case k.ShortTag() == yamlMergeTag:
+				if t := dealias(m.Content[i+1]); t.Kind == yaml.SequenceNode {
+					targets = append(targets, t.Content...)
+				} else {
+					targets = append(targets, t)
+				}
+			case own || !set[k.Value]:
+				set[k.Value] = true
+				out.Content = append(out.Content, m.Content[i], m.Content[i+1])
+			}
+		}
+		for _, t := range targets {
+			merge(t, false)
+		}
+	}
+	merge(n, true)
+	return out
+}
+
 // walkMapValue walks value v of mapping key k. The targets of a YAML merge
-// key are walked at the mapping's own path, since Kubernetes reads a merged
-// key as the mapping's own. Any other key names the path by the key it
-// resolves to, as YAML reads it, not by an alias's anchor name.
+// key are walked in turn. Only the image set walk meets one, since a site walk
+// reads each mapping through mergedMapping. Any other key names the path by
+// the key it resolves to, as YAML reads it, not by an alias's anchor name.
 func walkMapValue(k, v *yaml.Node, x *extraction) error {
 	if dealias(k).ShortTag() == yamlMergeTag {
 		targets := []*yaml.Node{v}
