@@ -284,6 +284,7 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 	x := &extraction{
 		seen:       map[string]struct{}{},
 		containers: map[*yaml.Node]*containerFields{},
+		walking:    map[*yaml.Node]bool{},
 		scanned:    map[*yaml.Node][]passedImage{},
 	}
 	if budget != nil {
@@ -467,6 +468,7 @@ type extraction struct {
 	kind       string
 	driverOff  bool
 	containers map[*yaml.Node]*containerFields
+	walking    map[*yaml.Node]bool
 	scanned    map[*yaml.Node][]passedImage
 	sites      map[string]string
 	lists      map[string][]string
@@ -784,6 +786,10 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 	if err := x.visit(); err != nil {
 		return err
 	}
+	if n.Kind == yaml.MappingNode || n.Kind == yaml.SequenceNode {
+		x.walking[n] = true
+		defer delete(x.walking, n)
+	}
 	switch n.Kind {
 	case yaml.MappingNode:
 		// First pass: collect sibling scalars for `image`, `repository`,
@@ -857,15 +863,7 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 		// Second pass: recurse into every value to catch image references
 		// nested deeper in the document.
 		for i := 0; i+1 < len(n.Content); i += 2 {
-			pop := func() {}
-			if x.sites != nil {
-				// An alias key names the path by the key it resolves to, as YAML
-				// reads it, not by its anchor's name.
-				pop = x.push(pathKey(dealias(n.Content[i]).Value), "")
-			}
-			err := walkForImages(n.Content[i+1], n.Content[i].Value, x)
-			pop()
-			if err != nil {
+			if err := walkMapValue(n.Content[i], n.Content[i+1], x); err != nil {
 				return err
 			}
 		}
@@ -879,7 +877,12 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 		}
 	case yaml.AliasNode:
 		// Follow the anchor target so an `image:` value reached via *alias
-		// is still surveyed. Rare in K8s manifests but cheap to handle.
+		// is still surveyed. Rare in K8s manifests but cheap to handle. An
+		// alias back into a node still being walked adds nothing, as merging
+		// a mapping into itself leaves it as it is.
+		if x.walking[n.Alias] {
+			return nil
+		}
 		if x.budget != nil {
 			x.budget.aliasDepth++
 			defer func() { x.budget.aliasDepth-- }()
@@ -928,6 +931,28 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 		x.addDriver(d)
 	}
 	return nil
+}
+
+// walkMapValue walks value v of mapping key k. The targets of a YAML merge
+// key are walked at the mapping's own path, since Kubernetes reads a merged
+// key as the mapping's own. Any other key names the path by the key it
+// resolves to, as YAML reads it, not by an alias's anchor name.
+func walkMapValue(k, v *yaml.Node, x *extraction) error {
+	if dealias(k).ShortTag() == yamlMergeTag {
+		targets := []*yaml.Node{v}
+		if t := dealias(v); t.Kind == yaml.SequenceNode {
+			targets = t.Content
+		}
+		for _, t := range targets {
+			if err := walkForImages(t, k.Value, x); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	pop := x.push(pathKey(dealias(k).Value), "")
+	defer pop()
+	return walkForImages(v, k.Value, x)
 }
 
 // walkSequence walks each element of list n, naming it in the path by

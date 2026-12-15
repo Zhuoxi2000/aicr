@@ -2134,6 +2134,22 @@ items:
 			wantLists: map[string][]string{},
 		},
 		{
+			name: "image merged into a container is sited as its own",
+			doc: `base: &base {image: example.com/a:1}
+containers:
+  - name: m
+    <<: *base
+  - name: n
+    <<: [*base]
+`,
+			wantSites: map[string]string{
+				"document:base.image":          "example.com/a:1",
+				"document:containers[m].image": "example.com/a:1",
+				"document:containers[n].image": "example.com/a:1",
+			},
+			wantLists: map[string][]string{},
+		},
+		{
 			name: "alias key names the path by the key it resolves to",
 			doc: `names: [&slot worker]
 spec:
@@ -2341,8 +2357,18 @@ func TestExtractImageSitesFromYAML_SiteBudgetDuringDescriptors(t *testing.T) {
 }
 
 func TestExtractImageSitesFromYAML_SelfMergingDocument(t *testing.T) {
-	_, err := ExtractImageSitesFromYAML([]byte("&self\nkind: Job\nmetadata: {name: j}\n<<: *self\nimage: example.com/a:1\n"))
-	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "image sites exceed")
+	doc := []byte("&self\nkind: Job\nmetadata: {name: j}\n<<: *self\nimage: example.com/a:1\n")
+	sites, err := ExtractImageSitesFromYAML(doc)
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	if want := map[string]string{"Job j:image": "example.com/a:1"}; !maps.Equal(sites, want) {
+		t.Errorf("sites = %v, want %v", sites, want)
+	}
+	set, err := ExtractImageSetFromYAML(doc)
+	if err != nil || !slices.Equal(set.Images, []string{"example.com/a:1"}) {
+		t.Errorf("ExtractImageSetFromYAML() = %v, %v, want example.com/a:1 and no error", set.Images, err)
+	}
 }
 
 func TestExtractImageSitesFromYAML_EarlierMergeTargetWins(t *testing.T) {
