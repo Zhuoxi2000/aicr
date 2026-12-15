@@ -2204,6 +2204,30 @@ spec:
 			},
 		},
 		{
+			name: "objects under items of a named resource whose kind ends in List",
+			doc: `apiVersion: example.com/v1
+kind: ImagePolicyList
+metadata: {name: p}
+items:
+  - {apiVersion: v1, kind: Pod, metadata: {name: a}, image: example.com/a:1}
+`,
+			wantSites: map[string]string{
+				`example.com/v1 ImagePolicyList p:items[object="v1 Pod a"].image`: "example.com/a:1",
+			},
+			wantLists: map[string][]string{},
+		},
+		{
+			name: "objects under items of a typed list",
+			doc: `apiVersion: v1
+kind: PodList
+metadata: {resourceVersion: "1"}
+items:
+  - {apiVersion: v1, kind: Pod, metadata: {name: a}, image: example.com/a:1}
+`,
+			wantSites: map[string]string{"v1 Pod a:image": "example.com/a:1"},
+			wantLists: map[string][]string{},
+		},
+		{
 			name: "records of a custom resource whose kind ends in List",
 			doc: `apiVersion: example.com/v1
 kind: ImageAllowList

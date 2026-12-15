@@ -213,11 +213,12 @@ func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
 // letter, digit, "_" or "-" is written quoted in brackets, and such a name, or
 // a name of digits only, as name= and the quoted name in brackets. Any other
 // list element that is an object with a kind and metadata is named as object=
-// and its quoted identity, so no two paths share a site. An item of a List
-// document is named as a document of its own. An image passed in an args or
-// command element as --flag=image is named by its flag, and any other such
-// element by its index. One template rendered with different values gives
-// the same sites, so two renders can be compared value by value. It returns
+// and its quoted identity, so no two paths share a site. An object under the
+// items of a List, a document whose kind ends in List and that has no name, is
+// named as a document of its own. An image passed in an args or command
+// element as --flag=image is named by its flag, and any other such element by
+// its index. One template rendered with different values gives the same
+// sites, so two renders can be compared value by value. It returns
 // ErrCodeInvalidRequest when the sites and images it keeps exceed
 // defaults.MaxImageSiteBytes, or the nodes it walks through YAML aliases
 // exceed defaults.MaxImageSiteAliasVisits.
@@ -308,7 +309,7 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 			site, group := x.objectSite(root)
 			x.path, x.pathGroups = []string{site}, []string{group}
 			x.listItems = nil
-			if strings.HasSuffix(x.memberScalar(root, "kind"), "List") {
+			if x.isListEnvelope(root) {
 				x.listItems = x.member(root, "items")
 			}
 		}
@@ -931,7 +932,7 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 
 // walkSequence walks each element of list n, naming it in the path by
 // sequenceElement with a count appended to a key an earlier element took. An
-// item of a List document that is an object takes a site of its own, as a
+// item of a List envelope that is an object takes a site of its own, as a
 // document does, so it does not depend on the List or its place in the
 // output. Any other item, such as a record in a custom resource whose kind
 // ends in List, is named as any list element is.
@@ -974,6 +975,15 @@ func (x *extraction) sequenceElement(c *yaml.Node, i int) string {
 		return "[object=" + strconv.Quote(x.objectIdentity(c)) + "]"
 	}
 	return elementKey(x.memberScalar(c, "name"), i)
+}
+
+// isListEnvelope reports whether document root n is a Kubernetes List, such
+// as a List or a PodList, which carries other objects under items. Its kind
+// ends in List and it has no metadata.name. A resource of a kind ending in
+// List that has a name is an object of its own, so its items keep its path.
+func (x *extraction) isListEnvelope(n *yaml.Node) bool {
+	return strings.HasSuffix(x.memberScalar(n, "kind"), "List") &&
+		x.memberScalar(x.member(n, "metadata"), "name") == ""
 }
 
 // isObject reports whether list element c is a Kubernetes object, with a
