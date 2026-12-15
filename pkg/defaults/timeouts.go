@@ -1228,10 +1228,10 @@ const (
 	MaxImageSiteBytes int64 = 64 * 1024 * 1024 // 64 MiB
 
 	// MaxImageSiteAliasVisits caps the nodes bom.ExtractImageSitesFromYAML
-	// walks through YAML aliases for one render. Nested aliases can expand a
-	// render without images far past its size, which MaxImageSiteBytes does
-	// not count. Without aliases the walk visits each node of the render
-	// once.
+	// walks through YAML aliases and merge keys for one render. Nested
+	// aliases and merges can expand a render without images far past its
+	// size, which MaxImageSiteBytes does not count. Without either, the walk
+	// visits each node of the render once.
 	MaxImageSiteAliasVisits int64 = 1 << 22
 
 	// MaxClusterExportBytes caps each file tools/mirror-coverage reads, an

@@ -220,8 +220,8 @@ func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
 // its index. One template rendered with different values gives the same
 // sites, so two renders can be compared value by value. It returns
 // ErrCodeInvalidRequest when the sites and images it keeps exceed
-// defaults.MaxImageSiteBytes, or the nodes it walks through YAML aliases
-// exceed defaults.MaxImageSiteAliasVisits.
+// defaults.MaxImageSiteBytes, or the nodes it walks through YAML aliases and
+// merge keys exceed defaults.MaxImageSiteAliasVisits.
 func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
 	_, sites, _, err := extractImages(data, newSiteBudget(), false)
 	return sites, err
@@ -244,8 +244,8 @@ func ExtractImageSitesWithListsFromYAML(data []byte) (map[string]string, map[str
 
 // siteBudget counts, for an extraction and the extractions of its embedded
 // documents, the bytes of the sites and images they keep against limit, and
-// the nodes they walk through a YAML alias against aliasLimit. aliasDepth is
-// the number of aliases the walk is inside.
+// the nodes they walk through a YAML alias or merge key against aliasLimit.
+// aliasDepth is the number of aliases and inherited values the walk is inside.
 type siteBudget struct {
 	used, limit                         int64
 	aliasVisits, aliasLimit, aliasDepth int64
@@ -264,8 +264,8 @@ func (b *siteBudget) exceeded() bool {
 func (b *siteBudget) err() error {
 	if b.aliasVisits > b.aliasLimit {
 		return errors.New(errors.ErrCodeInvalidRequest, fmt.Sprintf("walking image sites visits more than %d "+
-			"nodes through YAML aliases. An alias is walked at each place it is used, so nested aliases can "+
-			"expand a render far past its size", b.aliasLimit))
+			"nodes through YAML aliases and merge keys. Each is walked at each place it is used, so nested "+
+			"aliases and merges can expand a render far past its size", b.aliasLimit))
 	}
 	return errors.New(errors.ErrCodeInvalidRequest, fmt.Sprintf("image sites exceed %d bytes. A YAML alias is "+
 		"walked at each place it is used, so nested aliases can expand a render into more sites than it has bytes",
@@ -304,14 +304,11 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 			root = node.Content[0]
 		}
 		x.kind = x.memberScalar(root, "kind")
-		x.driverOff = x.kind == kindClusterPolicy && x.clusterPolicyDriverOff(node)
+		x.driverOff = x.kind == kindClusterPolicy && x.clusterPolicyDriverOff(root)
+		x.root, x.envelope, x.listItems = root, x.isListEnvelope(root), nil
 		if x.sites != nil {
 			site, group := x.objectSite(root)
 			x.path, x.pathGroups = []string{site}, []string{group}
-			x.listItems = nil
-			if x.isListEnvelope(root) {
-				x.listItems = x.member(root, "items")
-			}
 		}
 		return walkForImages(node, "", x)
 	})
@@ -480,6 +477,8 @@ type extraction struct {
 	siteKeys   *keySet
 	documents  *keySet
 	members    map[memberKey]*yaml.Node
+	root       *yaml.Node
+	envelope   bool
 	listItems  *yaml.Node
 	budget     *siteBudget
 	path       []string
@@ -517,8 +516,8 @@ func (x *extraction) addMappings(mappings, keys []*yaml.Node) error {
 	return nil
 }
 
-// visit counts a node the walk enters, when it is inside an alias, and returns
-// the budget's error once x is past its budget.
+// visit counts a node the walk enters inside an alias or inherited value, and
+// returns the budget's error once x is past its budget.
 func (x *extraction) visit() error {
 	if x.budget == nil {
 		return nil
@@ -742,13 +741,10 @@ func mappingScalar(n *yaml.Node, key string) string {
 	return ""
 }
 
-// clusterPolicyDriverOff reports whether the ClusterPolicy document doc sets
+// clusterPolicyDriverOff reports whether ClusterPolicy object n sets
 // spec.driver.enabled to false, read after YAML merge keys apply.
-func (x *extraction) clusterPolicyDriverOff(doc *yaml.Node) bool {
-	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
-		return false
-	}
-	driver := x.member(x.member(doc.Content[0], keySpec), keyDriver)
+func (x *extraction) clusterPolicyDriverOff(n *yaml.Node) bool {
+	driver := x.member(x.member(n, keySpec), keyDriver)
 	return driver != nil && strings.EqualFold(x.memberScalar(driver, keyEnabled), "false")
 }
 
@@ -875,7 +871,7 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 		// Second pass: recurse into every value to catch image references
 		// nested deeper in the document.
 		for _, e := range entries {
-			if err := x.walkMapValue(e.k, e.v, e.inherited); err != nil {
+			if err := x.walkMapValue(e.k, e.v, e.inherited, n == x.root); err != nil {
 				return err
 			}
 		}
@@ -910,10 +906,17 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 	if !strings.Contains(n.Value, "\n") {
 		return nil
 	}
+	var used int64
+	if x.budget != nil {
+		used = x.budget.used
+	}
 	set, sites, lists, err := extractImages([]byte(n.Value), x.budget, x.lists != nil)
 	if err != nil {
 		if IsInvalidStructuredImageDescriptor(err) || x.budget.exceeded() {
 			return err
+		}
+		if x.budget != nil {
+			x.budget.used = used
 		}
 		return nil
 	}
@@ -951,10 +954,11 @@ func entriesNode(entries []mapEntry) *yaml.Node {
 }
 
 // effectiveMapping returns mapping n as Kubernetes reads it once its YAML
-// merge keys apply, or n itself when it has none. It returns the budget's
-// error once reading the merges takes x past its budget.
+// merge keys apply and its alias keys resolve, or n itself when it has
+// neither. It returns the budget's error once reading the merges takes x past
+// its budget.
 func (x *extraction) effectiveMapping(n *yaml.Node) (*yaml.Node, error) {
-	if !hasMergeKey(n) {
+	if !hasMergeKey(n) && !slices.ContainsFunc(n.Content, func(k *yaml.Node) bool { return k.Kind == yaml.AliasNode }) {
 		return n, nil
 	}
 	entries, err := x.effectiveContent(n)
@@ -1044,25 +1048,46 @@ func (x *extraction) effectiveContent(n *yaml.Node) ([]mapEntry, error) {
 // walkMapValue walks value v of mapping key k, naming the path by the key it
 // resolves to, as YAML reads it, not by an alias's anchor name. An inherited
 // value, one a merge key brings in, is walked as through an alias, so the
-// budget counts each walk of it.
-func (x *extraction) walkMapValue(k, v *yaml.Node, inherited bool) error {
+// budget counts each walk of it. The items of a List envelope's root are
+// marked for walkSequence to walk as objects.
+func (x *extraction) walkMapValue(k, v *yaml.Node, inherited, atRoot bool) error {
 	if inherited && x.budget != nil {
 		x.budget.aliasDepth++
 		defer func() { x.budget.aliasDepth-- }()
 	}
 	key := dealias(k).Value
+	if atRoot && x.envelope && key == "items" {
+		x.listItems = dealias(v)
+	}
 	pop := x.push(pathKey(key), "")
 	defer pop()
 	return walkForImages(v, key, x)
 }
 
+// enterObject makes object n the document being walked and returns the
+// function that restores the walk's state.
+func (x *extraction) enterObject(n *yaml.Node) func() {
+	kind, driverOff, path, groups := x.kind, x.driverOff, x.path, x.pathGroups
+	x.kind = x.memberScalar(n, "kind")
+	x.driverOff = x.kind == kindClusterPolicy && x.clusterPolicyDriverOff(n)
+	if x.sites != nil {
+		site, group := x.objectSite(n)
+		x.path, x.pathGroups = []string{site}, []string{group}
+	}
+	return func() { x.kind, x.driverOff, x.path, x.pathGroups = kind, driverOff, path, groups }
+}
+
 // walkSequence walks each element of list n, naming it in the path by
 // sequenceElement with a count appended to a key an earlier element took. An
-// item of a List envelope that is an object takes a site of its own, as a
-// document does, so it does not depend on the List or its place in the
-// output. Any other item, such as a record in a custom resource whose kind
-// ends in List, is named as any list element is.
+// item of a List envelope that is an object is walked as a document, with a
+// site and driver dispatch of its own, so it does not depend on the List or
+// its place in the output. Any other item, such as a record in a custom
+// resource whose kind ends in List, is named as any list element is.
 func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
+	items := n == x.listItems
+	if items {
+		x.listItems = nil
+	}
 	var keys *keySet
 	var list string
 	if x.sites != nil {
@@ -1074,11 +1099,8 @@ func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 	for i, c := range n.Content {
 		pop := func() {}
 		switch {
-		case x.sites != nil && n == x.listItems && len(x.path) == 2 && x.path[1] == "items" && x.isObject(c):
-			path, groups := x.path, x.pathGroups
-			site, group := x.objectSite(c)
-			x.path, x.pathGroups = []string{site}, []string{group}
-			pop = func() { x.path, x.pathGroups = path, groups }
+		case items && x.isObject(c):
+			pop = x.enterObject(c)
 		case x.sites != nil:
 			base := x.sequenceElement(c, i)
 			pop = x.push(x.claim(keys, list, base, func() string { return siteOf(x.path, base) }))

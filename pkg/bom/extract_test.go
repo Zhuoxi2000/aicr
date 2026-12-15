@@ -2727,6 +2727,86 @@ spec:
 	}
 }
 
+func TestExtractImagesFromYAML_ListItemDispatchesDrivers(t *testing.T) {
+	doc := []byte(`apiVersion: v1
+kind: List
+items:
+  - apiVersion: nvidia.com/v1
+    kind: ClusterPolicy
+    metadata: {name: c}
+    spec:
+      driver: {enabled: false, repository: nvcr.io/nvidia, image: driver, version: "580.65.06"}
+      gds: {enabled: true, repository: nvcr.io/nvidia/cloud-native, image: nvidia-fs, version: "2.26.6"}
+  - apiVersion: v1
+    kind: Pod
+    metadata: {name: p}
+    spec:
+      containers: [{name: a, image: example.com/a:1}]
+`)
+	set, err := ExtractImageSetFromYAML(doc)
+	if err != nil {
+		t.Fatalf("ExtractImageSetFromYAML() error = %v", err)
+	}
+	if len(set.Drivers) != 2 {
+		t.Fatalf("drivers = %+v, want the policy's driver and gds", set.Drivers)
+	}
+	for _, d := range set.Drivers {
+		if !d.Disabled {
+			t.Errorf("driver %s = %+v, want Disabled, since spec.driver.enabled is false", d.Site, d)
+		}
+	}
+	if want := []string{"example.com/a:1"}; !slices.Equal(set.Images, want) {
+		t.Errorf("images = %v, want %v from the Pod", set.Images, want)
+	}
+	sites, err := ExtractImageSitesFromYAML(doc)
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	if want := map[string]string{"v1 Pod p:spec.containers[a].image": "example.com/a:1"}; !maps.Equal(sites, want) {
+		t.Errorf("sites = %v, want %v", sites, want)
+	}
+}
+
+func TestExtractImagesFromYAML_AliasedDescriptorKey(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	doc := []byte("keys: [&pin digest]\nimage: {repository: example.com/a, tag: v1, *pin : \"" + digest + "\"}\n")
+	want := "example.com/a:v1@" + digest
+	sites, err := ExtractImageSitesFromYAML(doc)
+	if err != nil {
+		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+	}
+	if !maps.Equal(sites, map[string]string{"document:image": want}) {
+		t.Errorf("sites = %v, want document:image = %s", sites, want)
+	}
+	set, err := ExtractImageSetFromYAML(doc)
+	if err != nil || !slices.Equal(set.Images, []string{want}) {
+		t.Errorf("ExtractImageSetFromYAML() = %v, %v, want %s and no error", set.Images, err, want)
+	}
+}
+
+func TestExtractImageSitesFromYAML_IgnoredEmbeddedDocumentReleasesBytes(t *testing.T) {
+	doc := func(embedded string) []byte {
+		return []byte("data:\n  doc: " + embedded + "\nspec:\n  image: example.com/b:1\n")
+	}
+	plain := newSiteBudget()
+	if _, _, _, err := extractImages(doc("x"), plain, true); err != nil {
+		t.Fatalf("extractImages() error = %v", err)
+	}
+	embedded := newSiteBudget()
+	if _, _, _, err := extractImages([]byte("image: example.com/a:1\n"), embedded, true); err != nil {
+		t.Fatalf("extractImages() error = %v", err)
+	}
+	// Fits the embedded sites, or the outer ones, but not both.
+	budget := &siteBudget{limit: plain.used + embedded.used - 1, aliasLimit: plain.aliasLimit}
+	_, sites, _, err := extractImages(doc("|\n    image: example.com/a:1\n    ---\n    [unclosed"), budget, true)
+	if err != nil {
+		t.Fatalf("extractImages() error = %v, want the unparsed document's bytes released", err)
+	}
+	if want := map[string]string{"document:spec.image": "example.com/b:1"}; !maps.Equal(sites, want) {
+		t.Errorf("sites = %v, want %v", sites, want)
+	}
+}
+
 func TestExtractImageSitesFromYAML_SelfMergingDocument(t *testing.T) {
 	doc := []byte("&self\nkind: Job\nmetadata: {name: j}\n<<: *self\nimage: example.com/a:1\n")
 	sites, err := ExtractImageSitesFromYAML(doc)
