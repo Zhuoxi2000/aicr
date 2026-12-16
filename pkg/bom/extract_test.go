@@ -971,6 +971,15 @@ spec:
 			want: []string{"quay.io/team/operator:v1"},
 		},
 		{
+			name: "merge tag on other text is a string key",
+			doc: `spec:
+  containers:
+    - image: quay.io/team/operator:v1
+      !!merge foo: {image: null}
+`,
+			want: []string{"quay.io/team/operator:v1"},
+		},
+		{
 			name: "alias of a merge key passes no args",
 			doc: `anchors: {&m <<: {}}
 spec:
@@ -3050,6 +3059,8 @@ func TestExtractImageSitesFromYAML_ObjectIdentity(t *testing.T) {
 		{"a space in the kind", `{apiVersion: v1, kind: "a b", metadata: {name: n}`, `"v1" "a b" "" "n"`},
 		{"a slash in the name", "{apiVersion: v1, kind: Pod, metadata: {name: a/b}", `"v1" "Pod" "" "a/b"`},
 		{"a slash in the kind", "{apiVersion: v1, kind: a/b, metadata: {name: n}", `"v1" "a/b" "" "n"`},
+		{"an alias key that resolves to kind", "{apiVersion: v1, keys: [&k kind], *k : Pod, metadata: {name: p}", "v1 Pod p"},
+		{"an alias key whose anchor is named kind", "{apiVersion: v1, kind: Pod, metadata: {name: p}, anchors: {&kind other: 0}, *kind : Secret", "v1 Pod p"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			sites, err := ExtractImageSitesFromYAML([]byte(tt.object + ", image: example.com/a:1}\n"))

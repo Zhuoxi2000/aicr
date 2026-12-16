@@ -480,7 +480,7 @@ func (x *extraction) member(n *yaml.Node, key string) *yaml.Node {
 					v = t
 				}
 			}
-		case k.Value == key:
+		case dealias(k).Value == key:
 			v = dealias(val)
 		}
 	}
@@ -1134,10 +1134,12 @@ func hasMergeKey(n *yaml.Node) bool {
 	return hasKey(n, isMergeKey)
 }
 
-// isMergeKey reports whether mapping key k is a YAML merge key as Kubernetes
-// reads one. A quoted "<<" and an alias of a merge key are string keys.
+// isMergeKey reports whether mapping key k is a YAML merge key, a "<<" scalar
+// that is not quoted or is tagged !!merge. As Kubernetes reads them, a quoted
+// "<<", an alias of a merge key, and other text tagged !!merge are string keys.
 func isMergeKey(k *yaml.Node) bool {
-	return k.Kind == yaml.ScalarNode && k.ShortTag() == yamlMergeTag
+	// An alias's Value is its anchor name, which the parser never reads as "<<".
+	return k.Value == "<<" && k.ShortTag() == yamlMergeTag
 }
 
 // hasKey reports whether a key of mapping n, not a value, satisfies match.
