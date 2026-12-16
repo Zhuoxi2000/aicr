@@ -1270,6 +1270,25 @@ func TestContainerValueImagesFindsEnvReferencesOnlyBesideAnEnvImage(t *testing.T
 	}
 }
 
+func TestCountGroupReturnsTheStoredToken(t *testing.T) {
+	x := &extraction{
+		budget: &siteBudget{limit: 1 << 20},
+		lists:  map[string][]string{},
+		groups: map[string]*claimGroup{},
+	}
+	base := strings.Repeat("k", 1<<10)
+	first := x.countGroup("sites", base, nil)
+	used := x.budget.used
+	for i := range 3 {
+		if got := x.countGroup("sites", base, nil); got != first || unsafe.StringData(got) != unsafe.StringData(first) {
+			t.Fatalf("claim %d returned its own token, want the group's stored token", i+2)
+		}
+	}
+	if x.budget.used != used || x.groups[first].count != 4 {
+		t.Errorf("used = %d, count = %d, want %d and 4, the token charged once", x.budget.used, x.groups[first].count, used)
+	}
+}
+
 func TestContainerFieldsOfEndsMergeCycle(t *testing.T) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal([]byte("&self\n<<: *self\nimage: quay.io/team/operator:v1\n"), &doc); err != nil {

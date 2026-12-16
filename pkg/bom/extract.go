@@ -738,10 +738,12 @@ type listEntry struct {
 }
 
 // claimGroup counts the claims of one base key. Its label is made by label
-// the first time a site places it, and kept in text.
+// the first time a site places it, and kept in text. token is its key in the
+// extraction's groups, made and charged once.
 type claimGroup struct {
 	label func() string
 	text  string
+	token string
 	count int
 }
 
@@ -756,20 +758,21 @@ func (x *extraction) claim(keys *keySet, kind, base string, label func() string)
 }
 
 // countGroup counts one member in the group of kind and base, labeled by
-// label, and returns the group's token. It returns "" when x keeps no lists.
+// label, and returns the group's token, the same string for every claim. It
+// returns "" when x keeps no lists.
 func (x *extraction) countGroup(kind, base string, label func() string) string {
 	if x.lists == nil {
 		return ""
 	}
-	token := kind + "\x00" + base
-	g := x.groups[token]
+	g := x.groups[kind+"\x00"+base]
 	if g == nil {
-		g = &claimGroup{label: label}
+		token := kind + "\x00" + base
+		g = &claimGroup{label: label, token: token}
 		x.groups[token] = g
 		x.budget.used += int64(len(token))
 	}
 	g.count++
-	return token
+	return g.token
 }
 
 // pathEntries returns the lists that can place the node being walked by
