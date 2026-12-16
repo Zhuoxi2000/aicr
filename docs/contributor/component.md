@@ -856,8 +856,8 @@ charts:
   each object's apiVersion, kind, namespace and name, each list element's
   name, each env or flag name, and each map key on the path. A chart that
   derives any of them from the image reference fails it. An image a
-  container passes as `--flag=image` in `args` or `command` is found by its
-  flag. One passed there any other way, such as after a separate `--flag`
+  container passes as `--flag=image` or `-flag=image` in `args` or
+  `command` is found by its flag. One passed there any other way, such as after a separate `--flag`
   element, is found by its position, so it must keep its position when a
   pin is written. Two or more pinned images found by position in one list
   fail the check, whatever their repositories, since it cannot tell their

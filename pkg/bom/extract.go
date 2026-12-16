@@ -31,6 +31,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/distribution/reference"
 	"github.com/opencontainers/go-digest"
@@ -207,20 +208,24 @@ func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
 // ExtractImageSitesFromYAML returns the images ExtractImageSetFromYAML lists
 // apart from driver descriptors, keyed by the site each is found at. A site
 // names the object by apiVersion, kind, namespace and name, then the path of
-// keys to the value, with a list element named by its name field when it has
-// one and by its index otherwise. A key with any character other than a
-// letter, digit, "_" or "-" is written quoted in brackets, and such a name, or
-// a name of digits only, as name= and the quoted name in brackets. Any other
-// list element that is an object with a kind and metadata is named as object=
-// and its quoted identity, so no two paths share a site. An object under the
-// items of a List, a document whose kind ends in List and that has no name, is
-// named as a document of its own. An image passed in an args or command
-// element as --flag=image is named by its flag, and any other such element by
-// its index. One template rendered with different values gives the same
+// keys to the value. An object with a namespace and no name ends in "/", a
+// missing apiVersion or kind is written "", and an object with a space, a
+// quote or a stray "/" in a field names all four quoted, so no two objects
+// share a name. A key with any character other than a letter, digit, "_" or
+// "-" is written quoted in brackets. A list element that is an object with a
+// kind and metadata is named as object= and its quoted identity, any other by
+// its name field when it has one, as name= and the quoted name in brackets
+// when the name is not plain or is digits only, and otherwise by its index.
+// An object under the items of a List, a document whose kind ends in List and
+// that has no name, is named as a document of its own. An image passed in an
+// args or command element as --flag=image or -flag=image is named by its flag,
+// and any other such element by its index. One template rendered with different values gives the same
 // sites when the values change no part of a site, such as a name, so two
 // renders can be compared value by value. It returns ErrCodeInvalidRequest
-// when the sites, images and keys it keeps exceed defaults.MaxImageSiteBytes, or the nodes it walks through YAML aliases and
-// merge keys exceed defaults.MaxImageSiteAliasVisits.
+// when the sites, images and keys it keeps exceed defaults.MaxImageSiteBytes,
+// the nodes it walks through YAML aliases and merge keys exceed
+// defaults.MaxImageSiteAliasVisits, or YAML embedded in a scalar nests deeper
+// than defaults.MaxImageSiteEmbeddedDepth.
 func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
 	_, sites, _, err := extractImages(data, newSiteBudget(), false)
 	return sites, err
@@ -228,10 +233,10 @@ func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
 
 // ExtractImageSitesWithListsFromYAML returns what ExtractImageSitesFromYAML
 // returns, and for each site placed by position, the lists that place it,
-// outermost first. A list element without a name and an args or command
+// outermost first. A list element named by its index and an args or command
 // element without a flag are placed by index, under the site of their list.
-// Objects that share an identity, list elements that share a name, images
-// that share a site, and images passed under one repeated flag or env name
+// Objects that share an identity, list elements that share a name or an
+// object identity, images that share a site, and images passed under one repeated flag or env name
 // are told apart only by an occurrence count, so each of them is placed by
 // position, the first included, under the shared identity, the list path with
 // the shared name, or the shared site without its count. The lists
@@ -245,23 +250,62 @@ func ExtractImageSitesWithListsFromYAML(data []byte) (map[string]string, map[str
 // documents, the bytes of the sites, images and keys they keep against limit,
 // and the nodes they walk through a YAML alias or merge key against
 // aliasLimit. aliasDepth is the number of aliases and inherited values the
-// walk is inside.
+// walk is inside, embedded the number of embedded documents it is inside, and
+// tooDeep reports embedded documents nested deeper than
+// defaults.MaxImageSiteEmbeddedDepth.
 type siteBudget struct {
 	used, limit                         int64
 	aliasVisits, aliasLimit, aliasDepth int64
+	embedded                            int
+	tooDeep                             bool
 }
+
+// aliasScalarBytes is the length of scalar value that counts as one node when
+// the scalar is reached through an alias, so a long scalar used many times
+// counts the bytes each use reads.
+const aliasScalarBytes = 64
 
 // newSiteBudget returns a budget with the limits from defaults.
 func newSiteBudget() *siteBudget {
 	return &siteBudget{limit: defaults.MaxImageSiteBytes, aliasLimit: defaults.MaxImageSiteAliasVisits}
 }
 
-// exceeded reports whether b has gone past either limit. A nil b never has.
+// chargeMerge counts one merge target as an alias visit and reports whether b
+// is then past its budget, so a lookup that reads merges before the walk
+// reaches them stops there and the walk returns the budget's error. A nil b
+// counts nothing.
+func (b *siteBudget) chargeMerge() bool {
+	if b == nil {
+		return false
+	}
+	b.aliasVisits++
+	return b.exceeded()
+}
+
+// exceeded reports whether b has gone past any limit. A nil b never has.
 func (b *siteBudget) exceeded() bool {
-	return b != nil && (b.used > b.limit || b.aliasVisits > b.aliasLimit)
+	return b != nil && (b.used > b.limit || b.aliasVisits > b.aliasLimit || b.tooDeep)
+}
+
+// chargeAlias counts n as an alias visit, with one more for every
+// aliasScalarBytes of a scalar's value, when n is an alias, and returns the
+// budget's error once x is past its budget.
+func (x *extraction) chargeAlias(n *yaml.Node) error {
+	if x.budget == nil || n.Kind != yaml.AliasNode || n.Alias == nil {
+		return nil
+	}
+	x.budget.aliasVisits += 1 + int64(len(n.Alias.Value))/aliasScalarBytes
+	if x.budget.exceeded() {
+		return x.budget.err()
+	}
+	return nil
 }
 
 func (b *siteBudget) err() error {
+	if b.tooDeep {
+		return errors.New(errors.ErrCodeInvalidRequest, fmt.Sprintf("YAML embedded in a scalar nests more than %d "+
+			"levels. Each level is parsed again from the text of the level above", defaults.MaxImageSiteEmbeddedDepth))
+	}
 	if b.aliasVisits > b.aliasLimit {
 		return errors.New(errors.ErrCodeInvalidRequest, fmt.Sprintf("walking image sites visits more than %d "+
 			"nodes through YAML aliases and merge keys. Each is walked at each place it is used, so nested "+
@@ -285,7 +329,14 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 		containers: map[*yaml.Node]*containerFields{},
 		walking:    map[*yaml.Node]bool{},
 		scanned:    map[*yaml.Node][]passedImage{},
+		embedded:   map[*yaml.Node]*embeddedDocument{},
 		members:    map[memberKey]*yaml.Node{},
+		driverSet:  map[DriverImage]struct{}{},
+		descriptor: map[*yaml.Node]string{},
+		elements:   map[*yaml.Node]*passedElement{},
+		values:     map[*yaml.Node]*passedElement{},
+		nameIDs:    map[*yaml.Node]int{},
+		names:      map[string]int{},
 	}
 	if budget != nil {
 		x.budget = budget
@@ -304,19 +355,29 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 		if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
 			root = node.Content[0]
 		}
+		// A document that is one bare scalar, such as prose or a config file
+		// read as YAML, holds no image, and reading it again as embedded YAML
+		// would only fold its blank lines one level at a time.
+		if root != nil && root.Kind == yaml.ScalarNode {
+			return nil
+		}
 		x.kind = x.memberScalar(root, "kind")
 		x.driverOff = x.kind == kindClusterPolicy && x.clusterPolicyDriverOff(root)
 		x.root, x.envelope, x.listItems = root, x.isListEnvelope(root), nil
 		if x.sites != nil {
 			site, group := x.objectSite(root)
-			x.path, x.pathGroups = []string{site}, []string{group}
+			x.path, x.pathGroups, x.pathLists = []string{site}, []string{group}, []*listSite{nil}
 		}
 		return walkForImages(node, "", x)
 	})
 	if err != nil {
 		return ImageSet{}, nil, nil, err
 	}
-	x.resolveLists()
+	if x.lists != nil {
+		if err := x.resolveLists(); err != nil {
+			return ImageSet{}, nil, nil, err
+		}
+	}
 	set := ImageSet{Images: make([]string, 0, len(x.seen)), Drivers: x.drivers}
 	for img := range x.seen {
 		set.Images = append(set.Images, img)
@@ -339,15 +400,34 @@ func (x *extraction) objectSite(root *yaml.Node) (string, string) {
 }
 
 // objectIdentity returns the apiVersion and kind of object n followed by its
-// namespace and name, leaving out each one n does not set. Each is read after
-// YAML merge keys apply, as Kubernetes reads it.
+// namespace and name, as "v1 Pod ns/name", "v1 Pod name", "v1 Pod ns/" or
+// "v1 Pod", with "" for an apiVersion or kind n does not set, or "" when n
+// sets none of the four. When a field holds a space, a quote, or a "/"
+// outside apiVersion, it returns all four quoted instead, so no two objects
+// share an identity. Each is read after YAML merge keys apply, as Kubernetes
+// reads it.
 func (x *extraction) objectIdentity(n *yaml.Node) string {
 	metadata := x.member(n, "metadata")
-	join := func(sep string, parts ...string) string {
-		return strings.Join(slices.DeleteFunc(parts, func(p string) bool { return p == "" }), sep)
+	apiVersion, kind := x.memberScalar(n, "apiVersion"), x.memberScalar(n, "kind")
+	namespace, name := x.memberScalar(metadata, "namespace"), x.memberScalar(metadata, "name")
+	if apiVersion == "" && kind == "" && namespace == "" && name == "" {
+		return ""
 	}
-	return join(" ", join(" ", x.memberScalar(n, "apiVersion"), x.memberScalar(n, "kind")),
-		join("/", x.memberScalar(metadata, "namespace"), x.memberScalar(metadata, "name")))
+	word := func(s, disallowed string) bool {
+		return !strings.ContainsFunc(s, unicode.IsSpace) && !strings.ContainsAny(s, disallowed)
+	}
+	if !word(apiVersion, `"`) || !word(kind, `"/`) || !word(namespace, `"/`) || !word(name, `"/`) {
+		return strings.Join([]string{strconv.Quote(apiVersion), strconv.Quote(kind),
+			strconv.Quote(namespace), strconv.Quote(name)}, " ")
+	}
+	id := cmp.Or(apiVersion, `""`) + " " + cmp.Or(kind, `""`)
+	switch {
+	case namespace != "":
+		id += " " + namespace + "/" + name
+	case name != "":
+		id += " " + name
+	}
+	return id
 }
 
 // memberKey names one key of one mapping in extraction.members.
@@ -381,6 +461,9 @@ func (x *extraction) member(n *yaml.Node, key string) *yaml.Node {
 		case k.ShortTag() == yamlMergeTag:
 			targets := mergeTargets(val)
 			for j := len(targets) - 1; j >= 0; j-- {
+				if x.budget.chargeMerge() {
+					break
+				}
 				if t := x.member(targets[j], key); t != nil {
 					v = t
 				}
@@ -472,6 +555,7 @@ type extraction struct {
 	driverOff  bool
 	containers map[*yaml.Node]*containerFields
 	decoded    map[*yaml.Node]bool
+	embedded   map[*yaml.Node]*embeddedDocument
 	walking    map[*yaml.Node]bool
 	scanned    map[*yaml.Node][]passedImage
 	sites      map[string]string
@@ -487,28 +571,47 @@ type extraction struct {
 	budget     *siteBudget
 	path       []string
 	pathGroups []string
+	pathLists  []*listSite
+	scopes     int
+	driverSet  map[DriverImage]struct{}
+	descriptor map[*yaml.Node]string
+	elements   map[*yaml.Node]*passedElement
+	values     map[*yaml.Node]*passedElement
+	nameIDs    map[*yaml.Node]int
+	names      map[string]int
+}
+
+// listSite is the site of a list being walked, made the first time a site
+// below it needs it.
+type listSite struct {
+	site string
 }
 
 // add records img, found at leaf below the node being walked.
 func (x *extraction) add(img, leaf string) {
 	x.seen[img] = struct{}{}
 	if x.sites != nil {
-		x.record(x.site(leaf), img, x.pathEntries())
+		site := x.site(leaf)
+		x.record(site, img, x.pathEntries(site))
 	}
 }
 
 // addMappings records the image each structured descriptor in mappings
-// names, at the key of the same index in keys. It returns a descriptor's
+// names, at the key of the same index in keys. Each descriptor is read once
+// however many aliases reach it. It returns a descriptor's
 // error, or the budget's error as soon as a site takes x past its budget.
 func (x *extraction) addMappings(mappings, keys []*yaml.Node) error {
 	for i, m := range mappings {
-		effective, err := x.effectiveMapping(m)
-		if err != nil {
-			return err
-		}
-		mapped, err := imageReferenceFromMapping(effective)
-		if err != nil {
-			return err
+		mapped, ok := x.descriptor[dealias(m)]
+		if !ok {
+			effective, err := x.effectiveMapping(m)
+			if err != nil {
+				return err
+			}
+			if mapped, err = imageReferenceFromMapping(effective); err != nil {
+				return err
+			}
+			x.descriptor[dealias(m)] = mapped
 		}
 		if isLikelyImage(mapped) {
 			x.add(mapped, pathKey(dealias(keys[i]).Value))
@@ -520,14 +623,15 @@ func (x *extraction) addMappings(mappings, keys []*yaml.Node) error {
 	return nil
 }
 
-// visit counts a node the walk enters inside an alias or inherited value, and
+// visit counts node n when the walk enters it inside an alias or inherited
+// value, with one more for every aliasScalarBytes of a scalar's value, and
 // returns the budget's error once x is past its budget.
-func (x *extraction) visit() error {
+func (x *extraction) visit(n *yaml.Node) error {
 	if x.budget == nil {
 		return nil
 	}
 	if x.budget.aliasDepth > 0 {
-		x.budget.aliasVisits++
+		x.budget.aliasVisits += 1 + int64(len(n.Value))/aliasScalarBytes
 	}
 	if x.budget.exceeded() {
 		return x.budget.err()
@@ -548,17 +652,18 @@ func (x *extraction) addPassed(n *yaml.Node) error {
 			continue
 		}
 		x.seen[p.image] = struct{}{}
-		entries := x.pathEntries()
+		site := x.site(p.leaf())
+		entries := x.pathEntries(site)
 		switch {
 		case x.lists != nil && p.name == "":
 			entries = append(entries, listEntry{list: x.site(p.field)})
-		case x.lists != nil:
-			// The images of one repeated flag or env name are told apart by
-			// their occurrence, so they share a group under the unsuffixed site.
-			named := x.site(p.field + elementKey(p.name, p.index))
-			entries = append(entries, listEntry{group: x.countGroup("passed", named, func() string { return named })})
+		case x.lists != nil && p.repeated:
+			// The elements of one repeated flag or env name are told apart by
+			// their occurrence, so its images are placed by position under the
+			// unsuffixed site.
+			entries = append(entries, listEntry{list: x.site(p.field + elementKey(p.name, p.index))})
 		}
-		x.record(x.site(p.leaf()), p.image, entries)
+		x.record(site, p.image, entries)
 		if x.budget.exceeded() {
 			return x.budget.err()
 		}
@@ -593,9 +698,11 @@ type listEntry struct {
 	list, group string
 }
 
-// claimGroup counts the claims of one base key, written as label.
+// claimGroup counts the claims of one base key. Its label is made by label
+// the first time a site places it, and kept in text.
 type claimGroup struct {
-	label string
+	label func() string
+	text  string
 	count int
 }
 
@@ -609,9 +716,8 @@ func (x *extraction) claim(keys *keySet, kind, base string, label func() string)
 	return key, x.countGroup(kind, base, label)
 }
 
-// countGroup counts one member in the group of kind and base, whose label is
-// made by label the first time, and returns the group's token. It returns ""
-// when x keeps no lists.
+// countGroup counts one member in the group of kind and base, labeled by
+// label, and returns the group's token. It returns "" when x keeps no lists.
 func (x *extraction) countGroup(kind, base string, label func() string) string {
 	if x.lists == nil {
 		return ""
@@ -619,25 +725,38 @@ func (x *extraction) countGroup(kind, base string, label func() string) string {
 	token := kind + "\x00" + base
 	g := x.groups[token]
 	if g == nil {
-		g = &claimGroup{label: label()}
+		g = &claimGroup{label: label}
 		x.groups[token] = g
-		x.budget.used += int64(len(token) + len(g.label))
+		x.budget.used += int64(len(token))
 	}
 	g.count++
 	return token
 }
 
 // pathEntries returns the lists that can place the node being walked by
-// position, outermost first, or nil when x keeps no lists.
-func (x *extraction) pathEntries() []listEntry {
+// position, outermost first, or nil when x keeps no lists. site starts with
+// the site of the node being walked, and each list's site is taken from it,
+// so a long path is not copied for each list on it.
+func (x *extraction) pathEntries(site string) []listEntry {
 	if x.lists == nil {
 		return nil
 	}
 	var entries []listEntry
+	// end is the length of the site of x.path[:k], which site starts with.
+	end := len(x.path[0]) + 1
 	for k := range x.path {
+		if l := x.pathLists[k]; l != nil && l.site == "" {
+			l.site = site[:end]
+		}
+		if k > 1 && !strings.HasPrefix(x.path[k], "[") {
+			end++
+		}
+		if k > 0 {
+			end += len(x.path[k])
+		}
 		switch {
 		case k > 0 && isIndexKey(x.path[k]):
-			entries = append(entries, listEntry{list: siteOf(x.path[:k], "")})
+			entries = append(entries, listEntry{list: x.pathLists[k].site})
 		case x.pathGroups[k] != "":
 			entries = append(entries, listEntry{group: x.pathGroups[k]})
 		}
@@ -647,8 +766,9 @@ func (x *extraction) pathEntries() []listEntry {
 
 // resolveLists sets x.lists from the entries each site recorded, keeping a
 // group only when its key was claimed more than once. Every claimant of such
-// a key, the first included, is then placed by position.
-func (x *extraction) resolveLists() {
+// a key, the first included, is then placed by position. It returns the
+// budget's error once the group labels it makes take x past its budget.
+func (x *extraction) resolveLists() error {
 	for key, entries := range x.pending {
 		var lists []string
 		for _, e := range entries {
@@ -656,13 +776,25 @@ func (x *extraction) resolveLists() {
 			case e.list != "":
 				lists = append(lists, e.list)
 			case e.group != "" && x.groups[e.group].count > 1:
-				lists = append(lists, x.groups[e.group].label)
+				g := x.groups[e.group]
+				if g.label != nil {
+					g.text, g.label = g.label(), nil
+					x.budget.used += int64(len(g.text))
+					if x.budget.exceeded() {
+						return x.budget.err()
+					}
+				}
+				lists = append(lists, g.text)
 			}
 		}
 		if len(lists) > 0 {
 			x.lists[key] = lists
 		}
 	}
+	if x.budget.exceeded() {
+		return x.budget.err()
+	}
+	return nil
 }
 
 // isIndexKey reports whether path key k names a list element by its index,
@@ -701,18 +833,23 @@ func siteOf(path []string, leaf string) string {
 	return b.String()
 }
 
-// push adds key to the path of the node being walked, when sites are kept,
-// and returns the function that removes it.
-func (x *extraction) push(key, group string) func() {
+// push adds key to the path of the node being walked, with the token of the
+// group that claimed it and the site of the list it names an element of, when
+// sites are kept, and returns the function that removes it.
+func (x *extraction) push(key, group string, list *listSite) func() {
 	if x.sites == nil {
 		return func() {}
 	}
-	x.path, x.pathGroups = append(x.path, key), append(x.pathGroups, group)
-	return func() { x.path, x.pathGroups = x.path[:len(x.path)-1], x.pathGroups[:len(x.pathGroups)-1] }
+	x.path, x.pathGroups, x.pathLists = append(x.path, key), append(x.pathGroups, group), append(x.pathLists, list)
+	return func() {
+		n := len(x.path) - 1
+		x.path, x.pathGroups, x.pathLists = x.path[:n], x.pathGroups[:n], x.pathLists[:n]
+	}
 }
 
 func (x *extraction) addDriver(d DriverImage) {
-	if !slices.Contains(x.drivers, d) {
+	if _, ok := x.driverSet[d]; !ok {
+		x.driverSet[d] = struct{}{}
 		x.drivers = append(x.drivers, d)
 	}
 }
@@ -788,7 +925,7 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 	if n == nil {
 		return nil
 	}
-	if err := x.visit(); err != nil {
+	if err := x.visit(n); err != nil {
 		return err
 	}
 	if n.Kind == yaml.MappingNode || n.Kind == yaml.SequenceNode {
@@ -897,6 +1034,9 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 		// Follow the anchor target so an `image:` value reached via *alias
 		// is still surveyed. Rare in K8s manifests but cheap to handle.
 		if x.budget != nil {
+			if x.budget.aliasVisits++; x.budget.exceeded() {
+				return x.budget.err()
+			}
 			x.budget.aliasDepth++
 			defer func() { x.budget.aliasDepth-- }()
 		}
@@ -910,45 +1050,62 @@ func walkForImages(n *yaml.Node, parentKey string, x *extraction) error {
 // walkEmbeddedYAMLScalar recurses into n if its value is itself a
 // serialized YAML document, merging any images and drivers found into x. It
 // returns nil, not an error, when n's value isn't valid YAML (a script, a
-// certificate). An invalid image descriptor inside a real embedded document
-// still returns an error. The embedded document is walked with its own kind.
+// certificate). An invalid image descriptor inside a real embedded document,
+// or the budget's error while reading it, still returns an error. The
+// embedded document is walked with its own kind, and read once however many
+// aliases reach n.
 func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
-	if !strings.Contains(n.Value, "\n") {
+	e, ok := x.embedded[n]
+	if !ok && !strings.Contains(n.Value, "\n") {
+		x.embedded[n] = nil
 		return nil
 	}
-	var used int64
-	if x.budget != nil {
-		used = x.budget.used
-	}
-	set, sites, lists, err := extractImages([]byte(n.Value), x.budget, x.lists != nil)
-	if err != nil {
-		if IsInvalidStructuredImageDescriptor(err) || x.budget.exceeded() {
+	if !ok {
+		var used int64
+		if x.budget != nil {
+			if x.budget.embedded >= defaults.MaxImageSiteEmbeddedDepth {
+				x.budget.tooDeep = true
+				return x.budget.err()
+			}
+			used = x.budget.used
+			x.budget.embedded++
+		}
+		set, sites, lists, err := extractImages([]byte(n.Value), x.budget, x.lists != nil)
+		if x.budget != nil {
+			x.budget.embedded--
+		}
+		if err != nil && (IsInvalidStructuredImageDescriptor(err) || x.budget.exceeded()) {
 			return err
 		}
+		// The sites kept are charged again below, under the outer site.
 		if x.budget != nil {
 			x.budget.used = used
 		}
-		return nil
-	}
-	for _, img := range set.Images {
-		x.seen[img] = struct{}{}
-	}
-	if x.sites != nil {
-		prefix := x.site("") + "|"
-		outer := x.pathEntries()
-		for _, site := range slices.Sorted(maps.Keys(sites)) {
-			entries := slices.Clone(outer)
-			for _, l := range lists[site] {
-				entries = append(entries, listEntry{list: prefix + l})
+		if err == nil {
+			e = &embeddedDocument{sites: sites, lists: lists}
+			for _, img := range set.Images {
+				x.seen[img] = struct{}{}
 			}
-			x.record(prefix+site, sites[site], entries)
-			if x.budget.exceeded() {
-				return x.budget.err()
+			for _, d := range set.Drivers {
+				x.addDriver(d)
 			}
 		}
+		x.embedded[n] = e
 	}
-	for _, d := range set.Drivers {
-		x.addDriver(d)
+	if e == nil || x.sites == nil || len(e.sites) == 0 {
+		return nil
+	}
+	prefix := x.site("") + "|"
+	outer := x.pathEntries(prefix)
+	for _, site := range slices.Sorted(maps.Keys(e.sites)) {
+		entries := slices.Clone(outer)
+		for _, l := range e.lists[site] {
+			entries = append(entries, listEntry{list: prefix + l})
+		}
+		x.record(prefix+site, e.sites[site], entries)
+		if x.budget.exceeded() {
+			return x.budget.err()
+		}
 	}
 	return nil
 }
@@ -968,7 +1125,7 @@ func entriesNode(entries []mapEntry) *yaml.Node {
 // neither. It returns the budget's error once reading the merges takes x past
 // its budget.
 func (x *extraction) effectiveMapping(n *yaml.Node) (*yaml.Node, error) {
-	if !hasMergeKey(n) && !slices.ContainsFunc(n.Content, func(k *yaml.Node) bool { return k.Kind == yaml.AliasNode }) {
+	if !hasMergeKey(n) && !hasKey(n, func(k *yaml.Node) bool { return k.Kind == yaml.AliasNode }) {
 		return n, nil
 	}
 	entries, err := x.effectiveContent(n)
@@ -980,7 +1137,17 @@ func (x *extraction) effectiveMapping(n *yaml.Node) (*yaml.Node, error) {
 
 // hasMergeKey reports whether mapping n has a YAML merge key.
 func hasMergeKey(n *yaml.Node) bool {
-	return slices.ContainsFunc(n.Content, func(k *yaml.Node) bool { return dealias(k).ShortTag() == yamlMergeTag })
+	return hasKey(n, func(k *yaml.Node) bool { return dealias(k).ShortTag() == yamlMergeTag })
+}
+
+// hasKey reports whether a key of mapping n, not a value, satisfies match.
+func hasKey(n *yaml.Node, match func(*yaml.Node) bool) bool {
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if match(n.Content[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // mapEntry is one key and value of a mapping as Kubernetes reads it, with
@@ -994,8 +1161,11 @@ type mapEntry struct {
 // once its YAML merge keys apply. Each merge key applies in place, so a later
 // key overrides an earlier one, and in a list of merge targets an earlier one
 // overrides a later one. A mapping without a merge key keeps all its entries.
-// With a budget, each inherited key counts as an alias visit, and
-// effectiveContent returns the budget's error once x is past its budget.
+// For a mapping with a merge key and a budget, each merge target and each
+// alias key counts as an alias visit, as does every key of a merge target or
+// of a mapping walked inside an alias, with one more for every
+// aliasScalarBytes of the key, and effectiveContent returns the budget's error
+// once x is past its budget.
 func (x *extraction) effectiveContent(n *yaml.Node) ([]mapEntry, error) {
 	if !hasMergeKey(n) {
 		entries := make([]mapEntry, 0, len(n.Content)/2)
@@ -1007,21 +1177,35 @@ func (x *extraction) effectiveContent(n *yaml.Node) ([]mapEntry, error) {
 	var order []string
 	byKey := map[string]mapEntry{}
 	merging := map[*yaml.Node]bool{}
+	aliased := x.budget != nil && x.budget.aliasDepth > 0
+	charge := func(inherited bool, k *yaml.Node) error {
+		if k.Kind == yaml.AliasNode {
+			return x.chargeAlias(k)
+		}
+		if x.budget == nil || (!inherited && !aliased) {
+			return nil
+		}
+		x.budget.aliasVisits += 1 + int64(len(k.Value))/aliasScalarBytes
+		if x.budget.exceeded() {
+			return x.budget.err()
+		}
+		return nil
+	}
 	var apply func(m *yaml.Node, inherited bool) error
 	apply = func(m *yaml.Node, inherited bool) error {
+		if err := charge(inherited, m); err != nil {
+			return err
+		}
 		// A target already being applied is skipped, which ends a cycle.
 		if m = dealias(m); m.Kind != yaml.MappingNode || merging[m] {
 			return nil
 		}
-		if inherited && x.budget != nil {
-			x.budget.aliasVisits++
-			if x.budget.exceeded() {
-				return x.budget.err()
-			}
-		}
 		merging[m] = true
 		defer delete(merging, m)
 		for i := 0; i+1 < len(m.Content); i += 2 {
+			if err := charge(inherited, m.Content[i]); err != nil {
+				return err
+			}
 			k := dealias(m.Content[i])
 			if k.ShortTag() == yamlMergeTag {
 				targets := mergeTargets(m.Content[i+1])
@@ -1031,12 +1215,6 @@ func (x *extraction) effectiveContent(n *yaml.Node) ([]mapEntry, error) {
 					}
 				}
 				continue
-			}
-			if inherited && x.budget != nil {
-				x.budget.aliasVisits++
-				if x.budget.exceeded() {
-					return x.budget.err()
-				}
 			}
 			if _, ok := byKey[k.Value]; !ok {
 				order = append(order, k.Value)
@@ -1065,37 +1243,47 @@ func (x *extraction) walkMapValue(k, v *yaml.Node, inherited, atRoot bool) error
 		x.budget.aliasDepth++
 		defer func() { x.budget.aliasDepth-- }()
 	}
+	if k.Kind == yaml.AliasNode {
+		if err := x.chargeAlias(k); err != nil {
+			return err
+		}
+	} else if err := x.visit(k); err != nil {
+		return err
+	}
 	key := dealias(k).Value
 	if atRoot && x.envelope && key == "items" {
 		x.listItems = dealias(v)
+		defer func() { x.listItems = nil }()
 	}
-	pop := x.push(pathKey(key), "")
-	defer pop()
+	if x.sites != nil {
+		pop := x.push(pathKey(key), "", nil)
+		defer pop()
+	}
 	return walkForImages(v, key, x)
 }
 
 // enterObject makes object n the document being walked and returns the
 // function that restores the walk's state.
 func (x *extraction) enterObject(n *yaml.Node) func() {
-	kind, driverOff, path, groups := x.kind, x.driverOff, x.path, x.pathGroups
+	kind, driverOff, path, groups, lists := x.kind, x.driverOff, x.path, x.pathGroups, x.pathLists
 	root, envelope, items := x.root, x.envelope, x.listItems
 	x.kind = x.memberScalar(n, "kind")
 	x.driverOff = x.kind == kindClusterPolicy && x.clusterPolicyDriverOff(n)
 	x.root, x.envelope, x.listItems = dealias(n), x.isListEnvelope(n), nil
 	if x.sites != nil {
 		site, group := x.objectSite(n)
-		x.path, x.pathGroups = []string{site}, []string{group}
+		x.path, x.pathGroups, x.pathLists = []string{site}, []string{group}, []*listSite{nil}
 	}
 	return func() {
-		x.kind, x.driverOff, x.path, x.pathGroups = kind, driverOff, path, groups
+		x.kind, x.driverOff, x.path, x.pathGroups, x.pathLists = kind, driverOff, path, groups, lists
 		x.root, x.envelope, x.listItems = root, envelope, items
 	}
 }
 
 // walkSequence walks each element of list n, naming it in the path by
 // sequenceElement with a count appended to a key an earlier element took. An
-// item of a List envelope that is an object is walked as a document, with a
-// site and driver dispatch of its own, so it does not depend on the List or
+// item of a List envelope that is an object, or a List without metadata, is
+// walked as a document, with a site and driver dispatch of its own, so it does not depend on the List or
 // its place in the output. Any other item, such as a record in a custom
 // resource whose kind ends in List, is named as any list element is.
 func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
@@ -1103,22 +1291,28 @@ func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 	if items {
 		x.listItems = nil
 	}
+	if len(n.Content) == 0 {
+		return nil
+	}
 	var keys *keySet
-	var list string
+	var list *listSite
+	var scope string
 	if x.sites != nil {
-		keys = newKeySet()
+		keys, list = newKeySet(), &listSite{}
 	}
 	if x.lists != nil {
-		list = siteOf(x.path, "")
+		scope = "list " + strconv.Itoa(x.scopes)
+		x.scopes++
 	}
 	for i, c := range n.Content {
 		pop := func() {}
 		switch {
-		case items && x.isObject(c):
+		case items && (x.isObject(c) || x.isListEnvelope(c)):
 			pop = x.enterObject(c)
 		case x.sites != nil:
 			base := x.sequenceElement(c, i)
-			pop = x.push(x.claim(keys, list, base, func() string { return siteOf(x.path, base) }))
+			key, group := x.claim(keys, scope, base, func() string { return list.site + base })
+			pop = x.push(key, group, list)
 		}
 		err := walkForImages(c, parentKey, x)
 		pop()
@@ -1510,10 +1704,12 @@ func hasRegistryFirstSegment(v string) bool {
 // is found in and the name or index of its element there. The name is the env
 // entry's name or the flag before the "=" of an args or command element.
 // repeat counts the earlier elements of the field with the same name, apart
-// from env entries a later entry always replaces before anything reads them.
+// from env entries a later entry always replaces before anything reads them,
+// and repeated reports that the field has more than one such element.
 type passedImage struct {
 	image, field, name string
 	index, repeat      int
+	repeated           bool
 }
 
 // leaf returns the site leaf of p, such as args[2], args[--helper-image],
@@ -1532,7 +1728,9 @@ func (p passedImage) leaf() string {
 // also has an image scalar, set directly or through a YAML merge key. Each
 // value must pass isPassedImage. For a mapping x has already scanned, it
 // returns what it found then when x keeps sites, and otherwise nil. It returns
-// the budget's error once decoding a shared sequence takes x past its budget.
+// the budget's error once decoding a shared sequence, reading an env entry's
+// merges, or counting the references of a reused env value takes x past its
+// budget.
 func containerValueImages(n *yaml.Node, x *extraction) ([]passedImage, error) {
 	if found, ok := x.scanned[n]; ok {
 		if x.sites != nil {
@@ -1541,64 +1739,82 @@ func containerValueImages(n *yaml.Node, x *extraction) ([]passedImage, error) {
 		return nil, nil
 	}
 	x.scanned[n] = nil
-	f := containerFieldsOf(n, x.containers)
+	f := containerFieldsOf(n, x.containers, x.budget)
 	if f.image == nil || (f.args == nil && f.command == nil && f.env == nil) {
 		return nil, nil
 	}
 	// Decoding a whole wide mapping, such as a ConfigMap's data, takes time
 	// quadratic in its key count, so only the four resolved values are decoded.
-	var image string
-	if f.image.Decode(&image) != nil || image == "" {
+	if scalarValue(f.image) == "" {
 		return nil, nil
 	}
+	reused := map[*yaml.Node]bool{}
 	for _, seq := range []*yaml.Node{f.args, f.command, f.env} {
-		if err := x.chargeDecode(seq); err != nil {
+		again, err := x.chargeDecode(seq)
+		if err != nil {
 			return nil, err
 		}
+		reused[seq] = again
 	}
-	args, argsAt := decodeElements[string](f.args, yaml.ScalarNode, nil)
-	command, commandAt := decodeElements[string](f.command, yaml.ScalarNode, nil)
-	env, envAt := decodeElements[envEntry](f.env, yaml.MappingNode, x.effectiveMapping)
 	var out []passedImage
 	for _, field := range []struct {
-		name   string
-		values []string
-		at     []int
-	}{{keyArgs, args, argsAt}, {keyCommand, command, commandAt}} {
-		flags := map[string]int{}
-		for j, v := range field.values {
-			i := field.at[j]
-			var flag string
+		name string
+		seq  *yaml.Node
+	}{{keyArgs, f.args}, {keyCommand, f.command}} {
+		elements, err := x.passedElements(field.seq, yaml.ScalarNode)
+		if err != nil {
+			return nil, err
+		}
+		flags, total := map[int]int{}, map[int]int{}
+		for _, e := range elements {
+			total[e.name]++
+		}
+		for _, e := range elements {
 			repeat := 0
-			if strings.HasPrefix(v, "-") {
+			if e.name != 0 {
 				// A bare flag is skipped. The element after it is checked on
 				// its own.
-				var ok bool
-				flag, v, ok = strings.Cut(v, "=")
-				repeat = flags[flag]
-				flags[flag]++
-				if !ok {
+				repeat = flags[e.name]
+				flags[e.name]++
+				if !e.hasValue {
 					continue
 				}
 			}
-			if isPassedImage(v) {
-				out = append(out, passedImage{image: v, field: field.name, name: flag, index: i, repeat: repeat})
+			if e.image {
+				out = append(out, passedImage{image: e.value, field: field.name, name: e.nameText, index: e.index,
+					repeat: repeat, repeated: e.name != 0 && total[e.name] > 1})
 			}
 		}
 	}
-	if !slices.ContainsFunc(env, func(e envEntry) bool { return isPassedImage(e.Value) }) {
+	env, err := x.passedElements(f.env, yaml.MappingNode)
+	if err != nil {
+		return nil, err
+	}
+	if err := x.chargeReads(env, reused[f.env]); err != nil {
+		return nil, err
+	}
+	if !slices.ContainsFunc(env, func(e indexedElement) bool { return e.image }) {
 		env = nil
 	}
-	names := map[string]int{}
+	names, total := map[int]int{}, map[int]int{}
 	shadowed := envShadowed(env)
+	for j, e := range env {
+		if !shadowed[j] {
+			total[e.name]++
+		}
+	}
 	for j, e := range env {
 		if shadowed[j] {
 			continue
 		}
-		repeat := names[e.Name]
-		names[e.Name]++
-		if isPassedImage(e.Value) {
-			out = append(out, passedImage{image: e.Value, field: keyEnv, name: e.Name, index: envAt[j], repeat: repeat})
+		repeat := 0
+		if e.name != 0 {
+			repeat = names[e.name]
+			names[e.name]++
+		}
+		if e.image {
+			out = append(out, passedImage{image: e.value, field: keyEnv, name: e.nameText, index: e.index,
+				repeat: repeat, repeated: e.name != 0 && total[e.name] > 1})
 		}
 	}
 	if x.sites != nil {
@@ -1608,71 +1824,192 @@ func containerValueImages(n *yaml.Node, x *extraction) ([]passedImage, error) {
 }
 
 // chargeDecode charges each element of sequence n as an alias visit when
-// another container has already decoded n, before n is decoded again. Many
-// containers can share one sequence through aliases or merge keys, so
-// decoding it for each would otherwise expand a render past its size.
-func (x *extraction) chargeDecode(n *yaml.Node) error {
+// another container has already decoded n, before n is decoded again, and
+// reports whether one had. Many containers can share one sequence through
+// aliases or merge keys, so decoding it for each would otherwise expand a
+// render past its size.
+func (x *extraction) chargeDecode(n *yaml.Node) (bool, error) {
 	if x.decoded == nil || n == nil {
-		return nil
+		return false, nil
 	}
 	if n = dealias(n); n.Kind != yaml.SequenceNode {
-		return nil
+		return false, nil
 	}
 	if !x.decoded[n] {
 		x.decoded[n] = true
-		return nil
+		return false, nil
 	}
 	x.budget.aliasVisits += int64(len(n.Content))
+	if x.budget.exceeded() {
+		return true, x.budget.err()
+	}
+	return true, nil
+}
+
+// chargeReads charges, as alias visits, the $(name) references of each env
+// entry reached through an alias or reusing a value another entry read, or of
+// every entry when another container already read env, before envShadowed
+// reads them again.
+func (x *extraction) chargeReads(env []indexedElement, reused bool) error {
+	if x.budget == nil {
+		return nil
+	}
+	for _, e := range env {
+		if reused || e.aliased || e.sharedValue {
+			x.budget.aliasVisits += int64(len(e.reads))
+		}
+	}
 	if x.budget.exceeded() {
 		return x.budget.err()
 	}
 	return nil
 }
 
-// decodeElements decodes each element of sequence n into a T and returns the
-// values with their indexes in n. An element of another kind than kind, such
-// as a mapping in a list of strings or a null in a list of env entries, is
-// skipped, and the elements after it keep their own indexes. When resolve is
-// set, each element is decoded from what resolve returns for it, and one it
-// fails on is skipped. An element is kept even when one of its members does
-// not decode, so an env entry with a malformed name still yields its value. A
-// nil n or one that is not a sequence decodes to none.
-func decodeElements[T any](n *yaml.Node, kind yaml.Kind,
-	resolve func(*yaml.Node) (*yaml.Node, error)) ([]T, []int) {
+// passedElement is what containerValueImages reads from one args, command or
+// env element, worked out once per element node. name is the interned flag
+// before the "=" of an args or command element that starts with "-", or the
+// env entry's name, and 0 for an element with neither. An env value's
+// references and image check are worked out once per value node, and
+// sharedValue reports an entry that reuses a value another entry read.
+type passedElement struct {
+	name        int
+	nameText    string
+	value       string
+	hasValue    bool
+	image       bool
+	valueFrom   bool
+	reads       []int
+	sharedValue bool
+}
 
+// indexedElement is a passedElement at its index in its list, and whether
+// the list reaches it through an alias.
+type indexedElement struct {
+	*passedElement
+	index   int
+	aliased bool
+}
+
+// passedElements returns the elements of sequence n of the given kind with
+// their indexes in n. An element of another kind, such as a mapping in a list
+// of strings or a null in a list of env entries, is skipped, and the elements
+// after it keep their own indexes. An element is kept even when one of its
+// members does not decode, so an env entry with a malformed name still yields
+// its value. A nil n or one that is not a sequence has none. It returns the
+// budget's error once reading an env entry's merges takes x past its budget.
+func (x *extraction) passedElements(n *yaml.Node, kind yaml.Kind) ([]indexedElement, error) {
 	if n == nil {
 		return nil, nil
 	}
 	if n = dealias(n); n.Kind != yaml.SequenceNode {
 		return nil, nil
 	}
-	values := make([]T, 0, len(n.Content))
-	at := make([]int, 0, len(n.Content))
+	elements := make([]indexedElement, 0, len(n.Content))
 	for i, c := range n.Content {
+		aliased := c.Kind == yaml.AliasNode
 		if c = dealias(c); c.Kind != kind {
 			continue
 		}
-		if resolve != nil {
-			var err error
-			if c, err = resolve(c); err != nil {
-				continue
-			}
+		e, ok, err := x.passedElement(c)
+		if err != nil {
+			return nil, err
 		}
-		var v T
-		var typeErr *yaml.TypeError
-		if err := c.Decode(&v); err != nil && !stderrors.As(err, &typeErr) {
-			continue
+		if ok {
+			elements = append(elements, indexedElement{e, i, aliased})
 		}
-		values = append(values, v)
-		at = append(at, i)
 	}
-	return values, at
+	return elements, nil
 }
 
-// envEntry is the part of a container env entry containerValueImages reads.
-type envEntry struct {
-	Name, Value string
-	ValueFrom   *yaml.Node `yaml:"valueFrom"`
+// passedElement returns what scalar or env mapping c holds, and false when it
+// does not decode, reading c once however many aliases reach it.
+func (x *extraction) passedElement(c *yaml.Node) (*passedElement, bool, error) {
+	if e, ok := x.elements[c]; ok {
+		return e, e != nil, nil
+	}
+	var e passedElement
+	var typeErr *yaml.TypeError
+	if c.Kind == yaml.ScalarNode {
+		var v string
+		if err := c.Decode(&v); err != nil && !stderrors.As(err, &typeErr) {
+			x.elements[c] = nil
+			return nil, false, nil
+		}
+		e.value, e.hasValue = v, true
+		if strings.HasPrefix(v, "-") {
+			e.nameText, e.value, e.hasValue = strings.Cut(v, "=")
+			e.name = x.intern(e.nameText)
+		}
+	} else {
+		effective, err := x.effectiveMapping(c)
+		if err != nil {
+			return nil, false, err
+		}
+		name, value := lastValue(effective, "name"), lastValue(effective, "value")
+		e.nameText, e.value, e.hasValue = scalarValue(name), scalarValue(value), true
+		e.valueFrom = lastValue(effective, "valueFrom") != nil
+		if id, ok := x.nameIDs[name]; ok && name != nil {
+			e.name = id
+		} else {
+			e.name = x.intern(e.nameText)
+			if name != nil {
+				x.nameIDs[name] = e.name
+			}
+		}
+		if read, ok := x.values[value]; ok && value != nil {
+			e.reads, e.image, e.sharedValue = read.reads, read.image, true
+			x.elements[c] = &e
+			return &e, true, nil
+		}
+		envReferences(e.value, func(name string) { e.reads = append(e.reads, x.intern(name)) })
+		e.image = isPassedImage(e.value)
+		if value != nil {
+			x.values[value] = &e
+		}
+		x.elements[c] = &e
+		return &e, true, nil
+	}
+	e.image = e.hasValue && isPassedImage(e.value)
+	x.elements[c] = &e
+	return &e, true, nil
+}
+
+// intern returns the id of name, the same for each call with the same name,
+// so later comparisons of it do not read it again. The empty name is 0.
+func (x *extraction) intern(name string) int {
+	if name == "" {
+		return 0
+	}
+	id, ok := x.names[name]
+	if !ok {
+		id = len(x.names) + 1
+		x.names[name] = id
+	}
+	return id
+}
+
+// lastValue returns the value node of the last key of mapping n written key,
+// with its aliases followed, as Kubernetes reads a repeated key, or nil.
+func lastValue(n *yaml.Node, key string) *yaml.Node {
+	var v *yaml.Node
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if dealias(n.Content[i]).Value == key {
+			v = dealias(n.Content[i+1])
+		}
+	}
+	return v
+}
+
+// scalarValue returns the text of scalar n with its alias followed, or "" for
+// a nil n, a null, or a node that is not a scalar.
+func scalarValue(n *yaml.Node) string {
+	if n == nil {
+		return ""
+	}
+	if n = dealias(n); n.Kind != yaml.ScalarNode || n.ShortTag() == yamlNullTag {
+		return ""
+	}
+	return n.Value
 }
 
 // envShadowed reports, for each entry of env, whether a later entry always
@@ -1680,19 +2017,24 @@ type envEntry struct {
 // value for the same name, with no entry from the next one through that one
 // reading $(name) as kubelet expands it, where $$ is an escaped $. A later
 // valueFrom does not shadow, since one that resolves to nothing leaves the
-// earlier value in place.
-func envShadowed(env []envEntry) []bool {
+// earlier value in place. An entry without a name neither shadows nor is
+// shadowed.
+func envShadowed(env []indexedElement) []bool {
 	shadowed := make([]bool, len(env))
 	// replaced holds, for each name, whether the entries after the current
 	// one replace it before they read it.
-	replaced := map[string]bool{}
+	replaced := map[int]bool{}
 	for i := len(env) - 1; i >= 0; i-- {
 		e := env[i]
-		shadowed[i] = replaced[e.Name]
-		if e.ValueFrom == nil {
-			replaced[e.Name] = true
+		if e.name != 0 {
+			shadowed[i] = replaced[e.name]
+			if !e.valueFrom {
+				replaced[e.name] = true
+			}
 		}
-		envReferences(e.Value, func(name string) { replaced[name] = false })
+		for _, name := range e.reads {
+			replaced[name] = false
+		}
 	}
 	return shadowed
 }
@@ -1719,6 +2061,13 @@ func envReferences(v string, read func(string)) {
 	}
 }
 
+// embeddedDocument holds the sites and lists extractImages returned for YAML
+// embedded in a scalar. Its images and drivers are added when it is read.
+type embeddedDocument struct {
+	sites map[string]string
+	lists map[string][]string
+}
+
 // containerFields holds the value nodes of the members containerValueImages
 // reads. Each is nil when the mapping does not set it.
 type containerFields struct {
@@ -1731,7 +2080,7 @@ type containerFields struct {
 // of merge targets an earlier one overrides a later one. memo holds each
 // mapping already resolved, so a target merged many times is resolved once,
 // and maps a mapping still being resolved to nil, so an alias cycle ends.
-func containerFieldsOf(n *yaml.Node, memo map[*yaml.Node]*containerFields) containerFields {
+func containerFieldsOf(n *yaml.Node, memo map[*yaml.Node]*containerFields, budget *siteBudget) containerFields {
 	n = dealias(n)
 	if n.Kind != yaml.MappingNode {
 		return containerFields{}
@@ -1750,7 +2099,10 @@ func containerFieldsOf(n *yaml.Node, memo map[*yaml.Node]*containerFields) conta
 		if k.ShortTag() == yamlMergeTag {
 			targets := mergeTargets(v)
 			for j := len(targets) - 1; j >= 0; j-- {
-				m := containerFieldsOf(targets[j], memo)
+				if budget.chargeMerge() {
+					break
+				}
+				m := containerFieldsOf(targets[j], memo, budget)
 				f.image = cmp.Or(m.image, f.image)
 				f.args = cmp.Or(m.args, f.args)
 				f.command = cmp.Or(m.command, f.command)
