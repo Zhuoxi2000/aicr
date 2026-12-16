@@ -1215,6 +1215,9 @@ func TestPassedElementsDecodeASharedEnvNodeOnce(t *testing.T) {
 
 			t.Errorf("element %d holds its own decoded text, want the text decoded once for its shared nodes", i)
 		}
+		if e.refs != got[0].refs {
+			t.Errorf("element %d has its own references, want those of its shared value node", i)
+		}
 	}
 }
 
@@ -1228,6 +1231,42 @@ func TestDecodedScalarReadsNoMappingKeys(t *testing.T) {
 	// Decoding the mapping would report each of its 19,900 duplicate key pairs.
 	if allocs := testing.AllocsPerRun(10, func() { got = decodedScalar(n) }); got != "" || allocs > 10 {
 		t.Errorf("decodedScalar() = %q with %.0f allocations, want \"\" without reading the keys", got, allocs)
+	}
+}
+
+func TestContainerValueImagesFindsEnvReferencesOnlyBesideAnEnvImage(t *testing.T) {
+	for _, tt := range []struct {
+		name, env string
+		found     bool
+	}{
+		{"no env image", "[{name: A, value: $(B)}, {name: C, value: x}]", false},
+		{"no env image, shared value", "[{name: A, value: &v $(B)}, {name: C, value: *v}]", false},
+		{"an env image", "[{name: A, value: $(B)}, {name: C, value: example.com/c:1}]", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var doc yaml.Node
+			if err := yaml.Unmarshal([]byte("image: quay.io/team/operator:v1\nenv: "+tt.env+"\n"), &doc); err != nil {
+				t.Fatalf("yaml.Unmarshal() error = %v", err)
+			}
+			n := doc.Content[0]
+			x := &extraction{
+				containers: map[*yaml.Node]*containerFields{},
+				scanned:    map[*yaml.Node][]passedImage{},
+				elements:   map[*yaml.Node]*passedElement{},
+				values:     map[*yaml.Node]*passedElement{},
+				nameIDs:    map[*yaml.Node]nameID{},
+			}
+			if _, err := containerValueImages(n, x); err != nil {
+				t.Fatalf("containerValueImages() error = %v", err)
+			}
+			e := x.elements[mappingValue(n, "env").Content[0]]
+			if e == nil || e.refs.found != tt.found {
+				t.Fatalf("references of $(B) found = %v, want %v", e != nil && e.refs.found, tt.found)
+			}
+			if tt.found && !slices.Equal(e.refs.names, []nameID{internName("B")}) {
+				t.Errorf("references = %v, want B", e.refs.names)
+			}
+		})
 	}
 }
 
@@ -3382,8 +3421,8 @@ func TestExtractImageSitesFromYAML_AliasedMergingMappingCountsOwnKeys(t *testing
 }
 
 func TestExtractImageSitesFromYAML_SharedEnvListCountsReads(t *testing.T) {
-	visits := func(value string) int64 {
-		env := "e: &e [{name: A, value: x}" + strings.Repeat(", {name: B, value: "+value+"}", 100) + "]\n"
+	visits := func(first, value string) int64 {
+		env := "e: &e [{name: A, value: " + first + "}" + strings.Repeat(", {name: B, value: "+value+"}", 100) + "]\n"
 		doc := env + "c1: {image: example.com/a:1, env: *e}\nc2: {image: example.com/b:1, env: *e}\n"
 		budget := newSiteBudget()
 		if _, _, _, err := extractImages([]byte(doc), budget, false); err != nil {
@@ -3392,8 +3431,12 @@ func TestExtractImageSitesFromYAML_SharedEnvListCountsReads(t *testing.T) {
 		return budget.aliasVisits
 	}
 	// The second container to read the list counts each entry's reference.
-	if got := visits("$(A)") - visits("x(A)"); got != 100 {
+	if got := visits("example.com/h:1", "$(A)") - visits("example.com/h:1", "x(A)"); got != 100 {
 		t.Errorf("100 references in a shared env list charge %d visits, want 100", got)
+	}
+	// A list holding no image is not checked for shadowing, so nothing reads them.
+	if got := visits("x", "$(A)") - visits("x", "x(A)"); got != 0 {
+		t.Errorf("100 references in a shared env list with no image charge %d visits, want 0", got)
 	}
 }
 

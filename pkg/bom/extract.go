@@ -1835,11 +1835,11 @@ func containerValueImages(n *yaml.Node, x *extraction) ([]passedImage, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := x.chargeReads(env, reused[f.env]); err != nil {
-		return nil, err
-	}
 	if !slices.ContainsFunc(env, func(e indexedElement) bool { return e.image }) {
 		env = nil
+	}
+	if err := x.chargeReads(env, reused[f.env]); err != nil {
+		return nil, err
 	}
 	names, total := map[nameID]int{}, map[nameID]int{}
 	shadowed := envShadowed(env)
@@ -1895,7 +1895,7 @@ func (x *extraction) chargeReads(env []indexedElement, reused bool) error {
 	var n int64
 	for _, e := range env {
 		if reused || e.aliased || e.sharedValue {
-			n += int64(len(e.reads))
+			n += int64(len(e.reads()))
 		}
 	}
 	return x.budget.charge(n)
@@ -1905,7 +1905,7 @@ func (x *extraction) chargeReads(env []indexedElement, reused bool) error {
 // env element, worked out once per element node. name is the interned flag
 // before the "=" of an args or command element that starts with "-", or the
 // env entry's name, and noName for an element with neither. An env value's
-// references and image check are worked out once per value node, and
+// image check and references are worked out once per value node, and
 // sharedValue reports an entry that reuses a value another entry read.
 type passedElement struct {
 	name        nameID
@@ -1914,8 +1914,27 @@ type passedElement struct {
 	hasValue    bool
 	image       bool
 	valueFrom   bool
-	reads       []nameID
+	refs        *envRefs
 	sharedValue bool
+}
+
+// envRefs holds the $(name) references of one env value node. They are found
+// only when the env list is checked for shadowing, which a list holding no
+// image skips.
+type envRefs struct {
+	names []nameID
+	found bool
+}
+
+// reads returns the names env entry e's value references, found once per
+// value node, however many entries share it.
+func (e *passedElement) reads() []nameID {
+	r := e.refs
+	if !r.found {
+		r.found = true
+		envReferences(e.value, func(name string) { r.names = append(r.names, internName(name)) })
+	}
+	return r.names
 }
 
 // indexedElement is a passedElement at its index in its list, and whether
@@ -2000,12 +2019,11 @@ func (x *extraction) passedElement(c *yaml.Node) (*passedElement, bool, error) {
 			e.nameText = id.Value()
 		}
 		if read, ok := x.values[value]; ok && value != nil {
-			e.value, e.reads, e.image, e.sharedValue = read.value, read.reads, read.image, true
+			e.value, e.refs, e.image, e.sharedValue = read.value, read.refs, read.image, true
 			x.elements[c] = &e
 			return &e, true, nil
 		}
-		e.value = decodedScalar(value)
-		envReferences(e.value, func(name string) { e.reads = append(e.reads, internName(name)) })
+		e.value, e.refs = decodedScalar(value), &envRefs{}
 		e.image = isPassedImage(e.value)
 		if value != nil {
 			x.values[value] = &e
@@ -2094,7 +2112,7 @@ func envShadowed(env []indexedElement) []bool {
 				replaced[e.name] = true
 			}
 		}
-		for _, name := range e.reads {
+		for _, name := range e.reads() {
 			replaced[name] = false
 		}
 	}
