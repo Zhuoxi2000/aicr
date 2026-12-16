@@ -1177,8 +1177,12 @@ func hasMergeKey(n *yaml.Node) bool {
 }
 
 // isMergeKey reports whether mapping key k is a YAML merge key, a "<<" scalar
-// that is not quoted or is tagged !!merge. As Kubernetes reads them, a quoted
-// "<<", an alias of a merge key, and other text tagged !!merge are string keys.
+// that is tagged !!merge or is plain with no tag or the tag !. As Kubernetes
+// reads them, any other "<<", such as a quoted one or one tagged !!str, an
+// alias of a merge key, and other text tagged !!merge are string keys. Two
+// keys are read the other way, since yaml.v3 parses each as a key Kubernetes
+// reads differently. ! "<<", which Kubernetes merges, parses as "<<", and
+// !<!!merge> <<, which it does not merge, parses as !!merge <<.
 func isMergeKey(k *yaml.Node) bool {
 	// An alias's Value is its anchor name, which the parser never reads as "<<".
 	return k.Value == "<<" && k.ShortTag() == yamlMergeTag
