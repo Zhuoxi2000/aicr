@@ -873,8 +873,10 @@ charts:
   `blockedBy` items makes no probe render. The failure names the
   component and chart version, then lists one problem per line. A problem
   is an image the list names that the chart does not render or the
-  reverse, a value the probe render gets wrong, a pin whose digest lands on
-  no value, or a group of pinned images placed by position. A problem one
+  reverse, a rendered reference that does not parse, a probe render that
+  fails or warns, a probe render whose image sites cannot be read, a value
+  the probe render gets wrong, a pin whose digest lands on no value, or a
+  group of pinned images placed by position. A problem one
   pin causes names that pin's image and path. When a value changes that no
   single pin explains, one line at the end names every pin written. The
   probe lists its first 20 problems and counts the rest.

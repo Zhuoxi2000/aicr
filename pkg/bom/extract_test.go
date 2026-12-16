@@ -961,6 +961,28 @@ spec:
 			want: []string{"quay.io/team/operator:v1"},
 		},
 		{
+			name: "alias of a merge key is a string key",
+			doc: `anchors: {&m <<: {}}
+spec:
+  containers:
+    - image: quay.io/team/operator:v1
+      *m : {image: null}
+`,
+			want: []string{"quay.io/team/operator:v1"},
+		},
+		{
+			name: "alias of a merge key passes no args",
+			doc: `anchors: {&m <<: {}}
+spec:
+  containers:
+    - image: quay.io/team/operator:v1
+      *m :
+        args:
+          - --worker-image=quay.io/team/worker:v1
+`,
+			want: []string{"quay.io/team/operator:v1"},
+		},
+		{
 			name: "earlier merge target wins",
 			doc: `first: &first
   args:
@@ -2057,6 +2079,11 @@ func TestKeySetClaim(t *testing.T) {
 	if s.next["a"] != 6 {
 		t.Errorf("next count of a = %d, want 6, so a later claim does not search from 2", s.next["a"])
 	}
+	// A count below the resume point is not searched again, even once free.
+	delete(s.taken, "a#2")
+	if got := s.claim("a"); got != "a#6" {
+		t.Errorf("claim after freeing a#2 = %q, want a#6", got)
+	}
 }
 
 // aliasBomb returns a document whose aliases nest depth levels deep, each
@@ -3022,6 +3049,7 @@ func TestExtractImageSitesFromYAML_ObjectIdentity(t *testing.T) {
 		{"no kind", "{apiVersion: v1, metadata: {name: j}", `v1 "" j`},
 		{"a space in the kind", `{apiVersion: v1, kind: "a b", metadata: {name: n}`, `"v1" "a b" "" "n"`},
 		{"a slash in the name", "{apiVersion: v1, kind: Pod, metadata: {name: a/b}", `"v1" "Pod" "" "a/b"`},
+		{"a slash in the kind", "{apiVersion: v1, kind: a/b, metadata: {name: n}", `"v1" "a/b" "" "n"`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			sites, err := ExtractImageSitesFromYAML([]byte(tt.object + ", image: example.com/a:1}\n"))
@@ -3190,6 +3218,43 @@ func TestExtractImageSitesFromYAML_MergeWorkCountsAsAliasVisits(t *testing.T) {
 	}
 }
 
+func TestExtractImageSitesFromYAML_AliasedMergingMappingCountsOwnKeys(t *testing.T) {
+	visits := func(keys int) int64 {
+		var leaf strings.Builder
+		leaf.WriteString("{<<: {}")
+		for i := range keys {
+			fmt.Fprintf(&leaf, ", k%d: 0", i)
+		}
+		leaf.WriteString("}")
+		budget := newSiteBudget()
+		if _, _, _, err := extractImages([]byte("a: &a "+leaf.String()+"\nb: *a\n"), budget, false); err != nil {
+			t.Fatalf("extractImages() error = %v", err)
+		}
+		return budget.aliasVisits
+	}
+	// Through the alias, each own key counts its key and value as the walk
+	// visits them, and the key again as the merge reads it.
+	if got := visits(100) - visits(0); got != 300 {
+		t.Errorf("100 own keys charge %d visits, want 300", got)
+	}
+}
+
+func TestExtractImageSitesFromYAML_SharedEnvListCountsReads(t *testing.T) {
+	visits := func(value string) int64 {
+		env := "e: &e [{name: A, value: x}" + strings.Repeat(", {name: B, value: "+value+"}", 100) + "]\n"
+		doc := env + "c1: {image: example.com/a:1, env: *e}\nc2: {image: example.com/b:1, env: *e}\n"
+		budget := newSiteBudget()
+		if _, _, _, err := extractImages([]byte(doc), budget, false); err != nil {
+			t.Fatalf("extractImages() error = %v", err)
+		}
+		return budget.aliasVisits
+	}
+	// The second container to read the list counts each entry's reference.
+	if got := visits("$(A)") - visits("x(A)"); got != 100 {
+		t.Errorf("100 references in a shared env list charge %d visits, want 100", got)
+	}
+}
+
 func TestExtractImageSitesFromYAML_EmbeddedDocumentReadOnce(t *testing.T) {
 	inner := "a: &a [" + strings.TrimSuffix(strings.Repeat("x, ", 10), ", ") + "]\n" +
 		"b: [" + strings.TrimSuffix(strings.Repeat("*a, ", 10), ", ") + "]\n" +
@@ -3236,6 +3301,53 @@ func TestExtractImageSitesFromYAML_MergeValueIsNotAMergeKey(t *testing.T) {
 	if want := map[string]string{"document:a.image": "example.com/a:1", "document:a.image#2": "example.com/b:1"}; !maps.Equal(sites, want) {
 		t.Errorf("sites = %v, want %v, every entry of a mapping with no merge key", sites, want)
 	}
+}
+
+func TestExtractImageSitesFromYAML_AliasOfMergeKeyIsAStringKey(t *testing.T) {
+	tests := []struct {
+		name, doc string
+		want      map[string]string
+	}{
+		{
+			name: "in an object's identity",
+			doc:  "apiVersion: v1\nkind: Pod\nmetadata: {name: p}\nanchors: {&m <<: {}}\n*m : {kind: Secret}\nspec: {containers: [{name: c, image: example.com/a:1}]}\n",
+			want: map[string]string{"v1 Pod p:spec.containers[c].image": "example.com/a:1"},
+		},
+		{
+			name: "in a walked mapping",
+			doc:  "anchors: {&m <<: {}}\na: {*m : {image: example.com/a:1}}\n",
+			want: map[string]string{`document:a["<<"].image`: "example.com/a:1"},
+		},
+		{
+			name: "in a walked mapping that also merges",
+			doc:  "anchors: {&m <<: {}}\na: {<<: {}, *m : {image: example.com/a:1}}\n",
+			want: map[string]string{`document:a["<<"].image`: "example.com/a:1"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sites, err := ExtractImageSitesFromYAML([]byte(tt.doc))
+			if err != nil {
+				t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
+			}
+			if !maps.Equal(sites, tt.want) {
+				t.Errorf("sites = %v, want %v", sites, tt.want)
+			}
+		})
+	}
+	t.Run("counts as any alias key", func(t *testing.T) {
+		visits := func(key string) int64 {
+			budget := newSiteBudget()
+			doc := "anchors: {&m <<: {}, &x x: {}}\na: {" + key + " : 0}\n"
+			if _, _, _, err := extractImages([]byte(doc), budget, false); err != nil {
+				t.Fatalf("extractImages() error = %v", err)
+			}
+			return budget.aliasVisits
+		}
+		if merge, plain := visits("*m"), visits("*x"); merge != plain {
+			t.Errorf("an alias of a merge key charges %d visits, want %d, as an alias of a plain key", merge, plain)
+		}
+	})
 }
 
 func TestExtractImageSitesFromYAML_CyclicListItemsReuseKeepsPath(t *testing.T) {

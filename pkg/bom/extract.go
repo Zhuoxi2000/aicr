@@ -466,9 +466,9 @@ func (x *extraction) member(n *yaml.Node, key string) *yaml.Node {
 	x.members[mk] = nil
 	var v *yaml.Node
 	for i := 0; i+1 < len(n.Content); i += 2 {
-		k, val := dealias(n.Content[i]), n.Content[i+1]
+		k, val := n.Content[i], n.Content[i+1]
 		switch {
-		case k.ShortTag() == yamlMergeTag:
+		case isMergeKey(k):
 			targets := mergeTargets(val)
 			for j := len(targets) - 1; j >= 0; j-- {
 				// A lookup past the budget stops, and the walk returns the
@@ -1131,7 +1131,13 @@ func (x *extraction) effectiveMapping(n *yaml.Node) (*yaml.Node, error) {
 
 // hasMergeKey reports whether mapping n has a YAML merge key.
 func hasMergeKey(n *yaml.Node) bool {
-	return hasKey(n, func(k *yaml.Node) bool { return dealias(k).ShortTag() == yamlMergeTag })
+	return hasKey(n, isMergeKey)
+}
+
+// isMergeKey reports whether mapping key k is a YAML merge key as Kubernetes
+// reads one. A quoted "<<" and an alias of a merge key are string keys.
+func isMergeKey(k *yaml.Node) bool {
+	return k.Kind == yaml.ScalarNode && k.ShortTag() == yamlMergeTag
 }
 
 // hasKey reports whether a key of mapping n, not a value, satisfies match.
@@ -1197,7 +1203,7 @@ func (x *extraction) effectiveContent(n *yaml.Node) ([]mapEntry, error) {
 				return err
 			}
 			k := dealias(m.Content[i])
-			if k.ShortTag() == yamlMergeTag {
+			if isMergeKey(m.Content[i]) {
 				targets := mergeTargets(m.Content[i+1])
 				for j := len(targets) - 1; j >= 0; j-- {
 					if err := apply(targets[j], true); err != nil {
@@ -2080,9 +2086,8 @@ func containerFieldsOf(n *yaml.Node, memo map[*yaml.Node]*containerFields, budge
 	memo[n] = nil
 	var f containerFields
 	for i := 0; i+1 < len(n.Content); i += 2 {
-		k, v := dealias(n.Content[i]), n.Content[i+1]
-		// A quoted "<<" is a string key, so the resolved tag decides a merge.
-		if k.ShortTag() == yamlMergeTag {
+		k, v := n.Content[i], n.Content[i+1]
+		if isMergeKey(k) {
 			targets := mergeTargets(v)
 			for j := len(targets) - 1; j >= 0; j-- {
 				// A lookup past the budget stops, and the caller returns the
@@ -2098,7 +2103,7 @@ func containerFieldsOf(n *yaml.Node, memo map[*yaml.Node]*containerFields, budge
 			}
 			continue
 		}
-		switch k.Value {
+		switch dealias(k).Value {
 		case imageKey:
 			f.image = v
 		case keyArgs:
