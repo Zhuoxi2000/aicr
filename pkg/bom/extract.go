@@ -334,6 +334,34 @@ func (b *siteBudget) err() error {
 		"aliases can expand a render into more sites and keys than it has bytes", b.limit))
 }
 
+// walkedRoot returns the root of YAML document node, or nil when it has none,
+// and whether extractImages walks the document. A document that is one bare
+// scalar, such as prose or a config file read as YAML, holds no image, and
+// reading it again as embedded YAML would only fold its blank lines one level
+// at a time.
+func walkedRoot(node *yaml.Node) (*yaml.Node, bool) {
+	var root *yaml.Node
+	if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
+		root = node.Content[0]
+	}
+	return root, root == nil || root.Kind != yaml.ScalarNode
+}
+
+// holdsWalkedDocument reports whether text parses as YAML up to a document
+// extractImages walks.
+func holdsWalkedDocument(text string) bool {
+	walked := false
+	// A parse error past a walked document leaves it walked, as extraction
+	// walks each document before it parses the next.
+	_ = EachYAMLDocument(stripHelmTemplates([]byte(text)), func(node *yaml.Node) error {
+		if _, ok := walkedRoot(node); ok {
+			walked = true
+		}
+		return nil
+	})
+	return walked
+}
+
 // extractImages walks data for ExtractImageSetFromYAML and, when budget is
 // set, also returns the site of each image, keeping them within budget. When
 // withLists is also set, it returns the lists that place each site by
@@ -368,14 +396,8 @@ func extractImages(data []byte, budget *siteBudget, withLists bool) (ImageSet, m
 		}
 	}
 	err := EachYAMLDocument(data, func(node *yaml.Node) error {
-		var root *yaml.Node
-		if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
-			root = node.Content[0]
-		}
-		// A document that is one bare scalar, such as prose or a config file
-		// read as YAML, holds no image, and reading it again as embedded YAML
-		// would only fold its blank lines one level at a time.
-		if root != nil && root.Kind == yaml.ScalarNode {
+		root, walked := walkedRoot(node)
+		if !walked {
 			return nil
 		}
 		x.enterObject(root)
@@ -667,16 +689,20 @@ func (x *extraction) addPassed(n *yaml.Node) error {
 		if x.sites == nil {
 			continue
 		}
-		site := x.site(p.leaf())
+		leaf := p.leaf()
+		site := x.site(leaf)
 		entries := x.pathEntries(site)
+		// site ends with leaf, which starts with the field and then its element
+		// key, so each list's site is a prefix of site.
+		field := len(site) - len(leaf) + len(p.field)
 		switch {
 		case x.lists != nil && p.name == "":
-			entries = append(entries, listEntry{list: x.site(p.field)})
+			entries = append(entries, listEntry{list: site[:field]})
 		case x.lists != nil && p.repeated:
 			// The elements of one repeated flag or env name are told apart by
 			// their occurrence, so its images are placed by position under the
 			// unsuffixed site.
-			entries = append(entries, listEntry{list: x.site(p.field + elementKey(p.name, p.index))})
+			entries = append(entries, listEntry{list: site[:field+len(elementKey(p.name, p.index))]})
 		}
 		x.record(site, p.image, entries)
 		if err := x.budget.check(); err != nil {
@@ -687,7 +713,8 @@ func (x *extraction) addPassed(n *yaml.Node) error {
 }
 
 // record maps site to img, with a count appended to a site already taken, so
-// no image replaces another.
+// no image replaces another. The lists in entries are charged where they are
+// made, since most share the bytes of a site.
 func (x *extraction) record(site, img string, entries []listEntry) {
 	key, group := x.claim(x.siteKeys, "sites", site, func() string { return site })
 	x.sites[key] = img
@@ -695,9 +722,6 @@ func (x *extraction) record(site, img string, entries []listEntry) {
 	if x.lists != nil {
 		x.pending[key] = append(entries, listEntry{group: group})
 		x.budget.used += int64(len(entries)+1) * listEntrySize
-		for _, e := range entries {
-			x.budget.used += int64(len(e.list))
-		}
 	}
 }
 
@@ -751,7 +775,8 @@ func (x *extraction) countGroup(kind, base string, label func() string) string {
 // pathEntries returns the lists that can place the node being walked by
 // position, outermost first, or nil when x keeps no lists. site starts with
 // the site of the node being walked, and each list's site is taken from it,
-// so a long path is not copied for each list on it.
+// so a long path is not copied for each list on it. Each list's site is
+// charged once, when it is taken.
 func (x *extraction) pathEntries(site string) []listEntry {
 	if x.lists == nil {
 		return nil
@@ -762,6 +787,7 @@ func (x *extraction) pathEntries(site string) []listEntry {
 	for k, p := range x.path {
 		if p.list != nil && p.list.site == "" {
 			p.list.site = site[:end]
+			x.budget.used += int64(end)
 		}
 		if k > 1 && !strings.HasPrefix(p.key, "[") {
 			end++
@@ -1058,6 +1084,12 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 		var used int64
 		if x.budget != nil {
 			if x.budget.embedded >= defaults.MaxImageSiteEmbeddedDepth {
+				// Text that holds no document to walk, such as prose or a
+				// script, nests no YAML deeper.
+				if !holdsWalkedDocument(n.Value) {
+					x.embedded[n] = nil
+					return nil
+				}
 				x.budget.tooDeep = true
 				return x.budget.err()
 			}
@@ -1092,11 +1124,21 @@ func walkEmbeddedYAMLScalar(n *yaml.Node, x *extraction) error {
 	prefix := x.site("") + "|"
 	outer := x.pathEntries(prefix)
 	for _, site := range slices.Sorted(maps.Keys(e.sites)) {
+		composed := prefix + site
 		entries := slices.Clone(outer)
 		for _, l := range e.lists[site] {
+			if strings.HasPrefix(site, l) {
+				entries = append(entries, listEntry{list: composed[:len(prefix)+len(l)]})
+				continue
+			}
+			// Any other list is a group's label, copied once its bytes fit.
+			x.budget.used += int64(len(prefix) + len(l))
+			if err := x.budget.check(); err != nil {
+				return err
+			}
 			entries = append(entries, listEntry{list: prefix + l})
 		}
-		x.record(prefix+site, e.sites[site], entries)
+		x.record(composed, e.sites[site], entries)
 		if err := x.budget.check(); err != nil {
 			return err
 		}
@@ -1936,23 +1978,29 @@ func (x *extraction) passedElement(c *yaml.Node) (*passedElement, bool, error) {
 			return nil, false, err
 		}
 		name, value := lastValue(effective, "name"), lastValue(effective, "value")
-		e.nameText, e.value, e.hasValue = scalarValue(name), scalarValue(value), true
+		e.hasValue = true
 		// A null valueFrom decodes as absent, so the entry has no source.
 		valueFrom := lastValue(effective, "valueFrom")
 		e.valueFrom = valueFrom != nil && (valueFrom.Kind != yaml.ScalarNode || valueFrom.ShortTag() != yamlNullTag)
-		if id, ok := x.nameIDs[name]; ok && name != nil {
-			e.name = id
-		} else {
-			e.name = internName(e.nameText)
+		// A name or value node is decoded once, however many entries reach it,
+		// since a !!binary node decodes to new text each time.
+		id, ok := x.nameIDs[name]
+		if !ok || name == nil {
+			id = internName(decodedScalar(name))
 			if name != nil {
-				x.nameIDs[name] = e.name
+				x.nameIDs[name] = id
 			}
 		}
+		e.name = id
+		if id != noName {
+			e.nameText = id.Value()
+		}
 		if read, ok := x.values[value]; ok && value != nil {
-			e.reads, e.image, e.sharedValue = read.reads, read.image, true
+			e.value, e.reads, e.image, e.sharedValue = read.value, read.reads, read.image, true
 			x.elements[c] = &e
 			return &e, true, nil
 		}
+		e.value = decodedScalar(value)
 		envReferences(e.value, func(name string) { e.reads = append(e.reads, internName(name)) })
 		e.image = isPassedImage(e.value)
 		if value != nil {
@@ -1979,6 +2027,22 @@ func internName(name string) nameID {
 		return noName
 	}
 	return unique.Make(name)
+}
+
+// decodedScalar returns n decoded as a string, as Kubernetes reads it, so a
+// !!binary value is its decoded text. It returns "" when n is nil, null, not
+// a scalar, or does not decode as a string.
+func decodedScalar(n *yaml.Node) string {
+	if n == nil {
+		return ""
+	}
+	// yaml.v3 compares every pair of a mapping's keys before it rejects the
+	// mapping as a string, so only a scalar is decoded.
+	var s string
+	if n = dealias(n); n.Kind != yaml.ScalarNode || n.Decode(&s) != nil {
+		return ""
+	}
+	return s
 }
 
 // lastValue returns the value node of the last key of mapping n written key,

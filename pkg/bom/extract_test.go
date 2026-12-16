@@ -971,6 +971,27 @@ spec:
 			want: []string{"quay.io/team/operator:v1"},
 		},
 		{
+			name: "binary env value decodes",
+			doc: `spec:
+  containers:
+    - image: quay.io/team/operator:v1
+      env:
+        - {name: HELPER, value: !!binary ZXhhbXBsZS5jb20vYTox}
+`,
+			want: []string{"example.com/a:1", "quay.io/team/operator:v1"},
+		},
+		{
+			name: "binary env name decodes",
+			doc: `spec:
+  containers:
+    - image: quay.io/team/operator:v1
+      env:
+        - {name: A, value: example.com/a:1}
+        - {name: !!binary QQ==, value: x}
+`,
+			want: []string{"quay.io/team/operator:v1"},
+		},
+		{
 			name: "merge tag on other text is a string key",
 			doc: `spec:
   containers:
@@ -1166,6 +1187,47 @@ func TestContainerValueImagesScansEachMappingOnce(t *testing.T) {
 	}
 	if got, err := containerValueImages(n, x); err != nil || got != nil {
 		t.Errorf("second containerValueImages() = %v, %v, want nil", got, err)
+	}
+}
+
+func TestPassedElementsDecodeASharedEnvNodeOnce(t *testing.T) {
+	var doc yaml.Node
+	in := "- {name: &n !!binary SEVMUEVS, value: &v !!binary ZXhhbXBsZS5jb20vYTox}\n" +
+		strings.Repeat("- {name: *n, value: *v}\n", 3)
+	if err := yaml.Unmarshal([]byte(in), &doc); err != nil {
+		t.Fatalf("yaml.Unmarshal() error = %v", err)
+	}
+	x := &extraction{
+		elements: map[*yaml.Node]*passedElement{},
+		values:   map[*yaml.Node]*passedElement{},
+		nameIDs:  map[*yaml.Node]nameID{},
+	}
+	got, err := x.passedElements(doc.Content[0], yaml.MappingNode)
+	if err != nil || len(got) != 4 {
+		t.Fatalf("passedElements() = %d elements, %v, want 4", len(got), err)
+	}
+	for i, e := range got {
+		if e.nameText != "HELPER" || e.value != "example.com/a:1" {
+			t.Fatalf("element %d = %q=%q, want HELPER=example.com/a:1", i, e.nameText, e.value)
+		}
+		if unsafe.StringData(e.nameText) != unsafe.StringData(got[0].nameText) ||
+			unsafe.StringData(e.value) != unsafe.StringData(got[0].value) {
+
+			t.Errorf("element %d holds its own decoded text, want the text decoded once for its shared nodes", i)
+		}
+	}
+}
+
+func TestDecodedScalarReadsNoMappingKeys(t *testing.T) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte("{"+strings.Repeat("a: 1, ", 200)+"}"), &doc); err != nil {
+		t.Fatalf("yaml.Unmarshal() error = %v", err)
+	}
+	n := doc.Content[0]
+	var got string
+	// Decoding the mapping would report each of its 19,900 duplicate key pairs.
+	if allocs := testing.AllocsPerRun(10, func() { got = decodedScalar(n) }); got != "" || allocs > 10 {
+		t.Errorf("decodedScalar() = %q with %.0f allocations, want \"\" without reading the keys", got, allocs)
 	}
 }
 
@@ -3112,6 +3174,59 @@ func TestExtractImageSitesWithListsFromYAML_ListSitesShareTheSitesBytes(t *testi
 	}
 }
 
+func TestExtractImageSitesWithListsFromYAML_ListSitesShareTheSitesBytesEverywhere(t *testing.T) {
+	key := strings.Repeat("k", 1<<10)
+	nested := "{image: example.com/a:1}"
+	for range 20 {
+		nested = "{" + key + ": [" + nested + "]}"
+	}
+	for _, tt := range []struct {
+		name, doc string
+		lists     int
+	}{
+		{"a list in embedded YAML", key + ": |\n  " + nested + "\n", 20},
+		{"an image passed by position", "{" + key + ": {image: example.com/op:1, args: [example.com/a:1]}}", 1},
+		{"an image passed under a repeated flag", "{" + key + ": {image: example.com/op:1, args: [--x=example.com/a:1, --x=example.com/b:1]}}", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sites, lists, err := ExtractImageSitesWithListsFromYAML([]byte(tt.doc))
+			if err != nil {
+				t.Fatalf("ExtractImageSitesWithListsFromYAML() error = %v", err)
+			}
+			for site, img := range sites {
+				if img == "example.com/op:1" {
+					continue
+				}
+				if len(lists[site]) != tt.lists {
+					t.Fatalf("lists[%q] has %d lists, want %d", site, len(lists[site]), tt.lists)
+				}
+				for i, l := range lists[site] {
+					if !strings.HasPrefix(site, l) || unsafe.StringData(l) != unsafe.StringData(site) {
+						t.Errorf("list %d of %s is a copy, want a prefix that shares the site's bytes", i, img)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestExtractImageSitesWithListsFromYAML_ListSiteChargedOnce(t *testing.T) {
+	key := strings.Repeat("k", 1<<10)
+	doc := "[" + strings.TrimSuffix(strings.Repeat("{image: example.com/a:1}, ", 400), ", ") + "]"
+	for range 20 {
+		doc = "{" + key + ": [" + doc + "]}"
+	}
+	// Each of the 400 sites is about 20 KiB. Charging every list again for
+	// each site it places would count more than the 64 MiB budget.
+	sites, _, err := ExtractImageSitesWithListsFromYAML([]byte(doc))
+	if err != nil {
+		t.Fatalf("ExtractImageSitesWithListsFromYAML() error = %v, want each list's site charged once", err)
+	}
+	if len(sites) != 400 {
+		t.Errorf("sites = %d, want 400", len(sites))
+	}
+}
+
 func TestExtractImageSitesWithListsFromYAML_GroupLabelsCountTowardBytes(t *testing.T) {
 	doc := func(second string) []byte {
 		return []byte("kind: Job\nmetadata: {name: j}\nimage: example.com/a:1\n---\n" +
@@ -3138,6 +3253,22 @@ func TestExtractImageSitesWithListsFromYAML_GroupLabelsCountTowardBytes(t *testi
 	if sites != nil {
 		t.Errorf("sites = %v, want nil with the error", sites)
 	}
+	t.Run("in embedded YAML", func(t *testing.T) {
+		key := strings.Repeat("k", 1<<10)
+		embedded := func(second string) int64 {
+			inner := strings.ReplaceAll(strings.TrimSuffix(string(doc(second)), "\n"), "\n", "\n  ")
+			budget := newSiteBudget()
+			if _, _, _, err := extractImages([]byte(key+": |\n  "+inner+"\n"), budget, true); err != nil {
+				t.Fatalf("extractImages() error = %v", err)
+			}
+			return budget.used
+		}
+		// Each of the two sites copies the label under the outer site.
+		copied := int64(2 * len("document:"+key+"|"+label))
+		if got := embedded("j") - embedded("k"); got < copied {
+			t.Errorf("shared identity charges %d more bytes, want at least %d for the copied labels", got, copied)
+		}
+	})
 }
 
 func TestExtractImageSitesFromYAML_EmbeddedSiteChargedOnce(t *testing.T) {
@@ -3560,19 +3691,28 @@ func TestExtractImageSitesFromYAML_RepeatedEnvKeyReadsTheLast(t *testing.T) {
 }
 
 func TestExtractImagesFromYAML_EmbeddedDepth(t *testing.T) {
-	nest := func(depth int) []byte {
-		doc := "image: example.com/a:1\n"
+	nest := func(depth int, beside string) []byte {
+		doc := "image: example.com/a:1\n" + beside
 		for range depth {
 			doc = "d: |\n" + "  " + strings.ReplaceAll(strings.TrimSuffix(doc, "\n"), "\n", "\n  ") + "\n"
 		}
 		return []byte(doc)
 	}
-	if _, err := ExtractImageSitesFromYAML(nest(defaults.MaxImageSiteEmbeddedDepth)); err != nil {
-		t.Errorf("ExtractImageSitesFromYAML() at the depth limit error = %v", err)
+	// Text at the limit that holds no document to walk is not nested YAML.
+	for _, beside := range []string{"", "note: |\n  line one\n  line two\n", "note: |\n  a: [b\n  c\n"} {
+		sites, err := ExtractImageSitesFromYAML(nest(defaults.MaxImageSiteEmbeddedDepth, beside))
+		if err != nil || !slices.Equal(slices.Collect(maps.Values(sites)), []string{"example.com/a:1"}) {
+			t.Errorf("ExtractImageSitesFromYAML() at the depth limit beside %q = %v, %v, want the image", beside, sites, err)
+		}
 	}
-	_, err := ExtractImageSitesFromYAML(nest(defaults.MaxImageSiteEmbeddedDepth + 1))
+	_, err := ExtractImageSitesFromYAML(nest(defaults.MaxImageSiteEmbeddedDepth+1, ""))
 	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "nests more than")
-	set, err := ExtractImageSetFromYAML(nest(defaults.MaxImageSiteEmbeddedDepth + 1))
+	// Text at the limit is nested YAML when any of its documents is walked.
+	for _, beside := range []string{"note: |\n  prose\n  ---\n  a: 1\n", "note: |\n  a: 1\n  ---\n  b: [c\n"} {
+		_, err = ExtractImageSitesFromYAML(nest(defaults.MaxImageSiteEmbeddedDepth, beside))
+		errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "nests more than")
+	}
+	set, err := ExtractImageSetFromYAML(nest(defaults.MaxImageSiteEmbeddedDepth+1, ""))
 	if err != nil || !slices.Equal(set.Images, []string{"example.com/a:1"}) {
 		t.Errorf("ExtractImageSetFromYAML() = %v, %v, want the image, as it keeps no budget", set.Images, err)
 	}
