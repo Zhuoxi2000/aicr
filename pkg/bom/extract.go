@@ -219,13 +219,13 @@ func ExtractImageSetFromYAML(data []byte) (ImageSet, error) {
 // An object under the items of a List, a document whose kind ends in List and
 // that has no name, is named as a document of its own. An image passed in an
 // args or command element as --flag=image or -flag=image is named by its flag,
-// and any other such element by its index. One template rendered with different values gives the same
-// sites when the values change no part of a site, such as a name, so two
-// renders can be compared value by value. It returns ErrCodeInvalidRequest
-// when the sites, images and keys it keeps exceed defaults.MaxImageSiteBytes,
-// the nodes it walks through YAML aliases and merge keys exceed
-// defaults.MaxImageSiteAliasVisits, or YAML embedded in a scalar nests deeper
-// than defaults.MaxImageSiteEmbeddedDepth.
+// and any other such element by its index. One template rendered with
+// different values gives the same sites when the values change no part of a
+// site, such as a name, so two renders can be compared value by value. It
+// returns ErrCodeInvalidRequest when the sites, images and keys it keeps
+// exceed defaults.MaxImageSiteBytes, the nodes it walks through YAML aliases
+// and merge keys exceed defaults.MaxImageSiteAliasVisits, or YAML embedded in
+// a scalar nests deeper than defaults.MaxImageSiteEmbeddedDepth.
 func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
 	_, sites, _, err := extractImages(data, newSiteBudget(), false)
 	return sites, err
@@ -236,11 +236,11 @@ func ExtractImageSitesFromYAML(data []byte) (map[string]string, error) {
 // outermost first. A list element named by its index and an args or command
 // element without a flag are placed by index, under the site of their list.
 // Objects that share an identity, list elements that share a name or an
-// object identity, images that share a site, and images passed under one repeated flag or env name
-// are told apart only by an occurrence count, so each of them is placed by
-// position, the first included, under the shared identity, the list path with
-// the shared name, or the shared site without its count. The lists
-// count toward the same budget as the sites.
+// object identity, images that share a site, and images passed under one
+// repeated flag or env name are told apart only by an occurrence count, so
+// each of them is placed by position, the first included, under the shared
+// identity, the list path with the shared name, or the shared site without
+// its count. The lists count toward the same budget as the sites.
 func ExtractImageSitesWithListsFromYAML(data []byte) (map[string]string, map[string][]string, error) {
 	_, sites, lists, err := extractImages(data, newSiteBudget(), true)
 	return sites, lists, err
@@ -1283,9 +1283,10 @@ func (x *extraction) enterObject(n *yaml.Node) func() {
 // walkSequence walks each element of list n, naming it in the path by
 // sequenceElement with a count appended to a key an earlier element took. An
 // item of a List envelope that is an object, or a List without metadata, is
-// walked as a document, with a site and driver dispatch of its own, so it does not depend on the List or
-// its place in the output. Any other item, such as a record in a custom
-// resource whose kind ends in List, is named as any list element is.
+// walked as a document, with a site and driver dispatch of its own, so it
+// does not depend on the List or its place in the output. Any other item,
+// such as a record in a custom resource whose kind ends in List, is named as
+// any list element is.
 func walkSequence(n *yaml.Node, parentKey string, x *extraction) error {
 	items := n == x.listItems
 	if items {
@@ -1728,9 +1729,9 @@ func (p passedImage) leaf() string {
 // also has an image scalar, set directly or through a YAML merge key. Each
 // value must pass isPassedImage. For a mapping x has already scanned, it
 // returns what it found then when x keeps sites, and otherwise nil. It returns
-// the budget's error once decoding a shared sequence, reading an env entry's
-// merges, or counting the references of a reused env value takes x past its
-// budget.
+// the budget's error once reading n's merge targets, decoding a shared
+// sequence, reading an env entry's merges, or counting the references of a
+// reused env value takes x past its budget.
 func containerValueImages(n *yaml.Node, x *extraction) ([]passedImage, error) {
 	if found, ok := x.scanned[n]; ok {
 		if x.sites != nil {
@@ -1740,6 +1741,9 @@ func containerValueImages(n *yaml.Node, x *extraction) ([]passedImage, error) {
 	}
 	x.scanned[n] = nil
 	f := containerFieldsOf(n, x.containers, x.budget)
+	if x.budget.exceeded() {
+		return nil, x.budget.err()
+	}
 	if f.image == nil || (f.args == nil && f.command == nil && f.env == nil) {
 		return nil, nil
 	}
@@ -1947,7 +1951,9 @@ func (x *extraction) passedElement(c *yaml.Node) (*passedElement, bool, error) {
 		}
 		name, value := lastValue(effective, "name"), lastValue(effective, "value")
 		e.nameText, e.value, e.hasValue = scalarValue(name), scalarValue(value), true
-		e.valueFrom = lastValue(effective, "valueFrom") != nil
+		// A null valueFrom decodes as absent, so the entry has no source.
+		valueFrom := lastValue(effective, "valueFrom")
+		e.valueFrom = valueFrom != nil && (valueFrom.Kind != yaml.ScalarNode || valueFrom.ShortTag() != yamlNullTag)
 		if id, ok := x.nameIDs[name]; ok && name != nil {
 			e.name = id
 		} else {
@@ -2017,8 +2023,9 @@ func scalarValue(n *yaml.Node) string {
 // value for the same name, with no entry from the next one through that one
 // reading $(name) as kubelet expands it, where $$ is an escaped $. A later
 // valueFrom does not shadow, since one that resolves to nothing leaves the
-// earlier value in place. An entry without a name neither shadows nor is
-// shadowed.
+// earlier value in place. A null valueFrom is no source, so its entry sets a
+// literal value, empty when it has none. An entry without a name neither
+// shadows nor is shadowed.
 func envShadowed(env []indexedElement) []bool {
 	shadowed := make([]bool, len(env))
 	// replaced holds, for each name, whether the entries after the current

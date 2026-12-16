@@ -27,6 +27,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+	"unsafe"
 
 	"gopkg.in/yaml.v3"
 	"k8s.io/kubernetes/third_party/forked/golang/expansion"
@@ -701,6 +703,34 @@ func TestExtractImagesFromYAML_ContainerValues(t *testing.T) {
 			want: []string{reloader},
 		},
 		{
+			name: "repeated env name before a null valueFrom",
+			container: `env:
+  - name: RELOADER_IMAGE
+    value: ` + reloader + `
+  - name: RELOADER_IMAGE
+    valueFrom: null`,
+			want: nil,
+		},
+		{
+			name: "repeated env name before a value with an empty valueFrom",
+			container: `env:
+  - name: RELOADER_IMAGE
+    value: quay.io/team/stale:v1
+  - name: RELOADER_IMAGE
+    value: ` + reloader + `
+    valueFrom:`,
+			want: []string{reloader},
+		},
+		{
+			name: "repeated env name before a valueFrom mapping tagged null",
+			container: `env:
+  - name: RELOADER_IMAGE
+    value: ` + reloader + `
+  - name: RELOADER_IMAGE
+    valueFrom: !!null {configMapKeyRef: {name: images, key: reloader, optional: true}}`,
+			want: []string{reloader},
+		},
+		{
 			name:      "single-dash flag=value arg",
 			container: "args:\n  - -reloader-image=" + reloader,
 			want:      []string{reloader},
@@ -1052,12 +1082,26 @@ func TestEnvReferencesMatchesKubeletExpansion(t *testing.T) {
 	}
 }
 
-func TestExtractImageSitesFromYAML_UnclosedEnvReferencesScanOnce(t *testing.T) {
+func TestEnvReferencesStopsAtAnUnclosedReference(t *testing.T) {
+	// A scan that looks for ")" again after each of these 2^21 unclosed
+	// references reads about 4*10^12 bytes.
+	v := strings.Repeat("$(", 1<<21)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		envReferences(v, func(string) {})
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("envReferences() did not return in 5s, so it scans past an unclosed reference")
+	}
+}
+
+func TestExtractImageSitesFromYAML_UnclosedEnvReferences(t *testing.T) {
 	doc := "image: example.com/op:1\nenv:\n" +
 		"  - {name: HELPER, value: example.com/helper:1}\n" +
 		"  - {name: NOTE, value: \"" + strings.Repeat("$(", 1<<19) + "\"}\n"
-	// A scan that restarts at each unclosed reference takes minutes here, and
-	// fails on the test timeout.
 	sites, err := ExtractImageSitesFromYAML([]byte(doc))
 	if err != nil {
 		t.Fatalf("ExtractImageSitesFromYAML() error = %v", err)
@@ -1120,6 +1164,20 @@ func TestContainerFieldsOfChargesMergeTargets(t *testing.T) {
 	spent := &siteBudget{limit: 1 << 20}
 	if got := containerFieldsOf(c, map[*yaml.Node]*containerFields{}, spent); got.image != nil || spent.aliasVisits != 1 {
 		t.Errorf("containerFieldsOf() image = %v, alias visits = %d, want no merge read past the limit", got.image, spent.aliasVisits)
+	}
+}
+
+func TestExtractImageSitesFromYAML_ContainerMergePastBudgetStops(t *testing.T) {
+	// The merge target counts once when the mapping is walked and once when
+	// its container fields are read, and nothing is walked after that.
+	doc := []byte("x: {<<: {}}\n")
+	if _, _, _, err := extractImages(doc, &siteBudget{limit: 1 << 20, aliasLimit: 2}, false); err != nil {
+		t.Fatalf("extractImages() error = %v, want none at the limit", err)
+	}
+	_, sites, _, err := extractImages(doc, &siteBudget{limit: 1 << 20, aliasLimit: 1}, false)
+	errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, "visits more than 1")
+	if sites != nil {
+		t.Errorf("sites = %v, want nil with the error", sites)
 	}
 }
 
@@ -2986,6 +3044,33 @@ func TestExtractImageSitesWithListsFromYAML_WideListKeepsItsSiteOnce(t *testing.
 	}
 	if _, _, _, err := extractImages([]byte(b.String()), &siteBudget{limit: 1 << 16, aliasLimit: 1 << 20}, true); err != nil {
 		t.Errorf("extractImages() error = %v, want the list's 1 KiB site not copied per element", err)
+	}
+}
+
+func TestExtractImageSitesWithListsFromYAML_ListSitesShareTheSitesBytes(t *testing.T) {
+	key := strings.Repeat("k", 1<<10)
+	doc := "{image: example.com/a:1}"
+	for range 20 {
+		doc = "{" + key + ": [" + doc + "]}"
+	}
+	sites, lists, err := ExtractImageSitesWithListsFromYAML([]byte(doc))
+	if err != nil {
+		t.Fatalf("ExtractImageSitesWithListsFromYAML() error = %v", err)
+	}
+	if len(sites) != 1 {
+		t.Fatalf("sites = %v, want one", sites)
+	}
+	for site := range sites {
+		if len(lists[site]) != 20 {
+			t.Fatalf("lists[%q] has %d lists, want 20", site, len(lists[site]))
+		}
+		// A list's site is the start of the site it places, so it holds no
+		// bytes of its own however deep the site is.
+		for i, l := range lists[site] {
+			if !strings.HasPrefix(site, l) || unsafe.StringData(l) != unsafe.StringData(site) {
+				t.Errorf("list %d of the site is a copy, want a prefix that shares the site's bytes", i)
+			}
+		}
 	}
 }
 

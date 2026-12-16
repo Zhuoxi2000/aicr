@@ -1233,10 +1233,11 @@ const (
 	// MaxImageSiteAliasVisits caps the nodes bom.ExtractImageSitesFromYAML
 	// and bom.ExtractImageSitesWithListsFromYAML walk through YAML aliases
 	// and merge keys for one render, where a scalar reached through an alias
-	// or merge counts one more node for every 64 bytes of its value. Nested aliases and merges
-	// can make the walk visit far more nodes than the render has, and
-	// MaxImageSiteBytes counts only what the walk keeps, not the nodes it
-	// visits. Without either, the walk visits each node of the render once.
+	// or merge counts one more node for every 64 bytes of its value. Nested
+	// aliases and merges can make the walk visit far more nodes than the
+	// render has, and MaxImageSiteBytes counts only what the walk keeps, not
+	// the nodes it visits. Without either, the walk visits each node of the
+	// render once.
 	MaxImageSiteAliasVisits int64 = 1 << 22
 
 	// MaxImageSiteEmbeddedDepth caps how deeply YAML embedded in a scalar
