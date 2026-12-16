@@ -23,6 +23,8 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/util/sets"
+
 	"aicr.run/pkg/bom"
 	pkgcomponent "aicr.run/pkg/component"
 	"aicr.run/pkg/errors"
@@ -943,14 +945,14 @@ func TestVerifyRenderedPinsReadsSitesOnlyForPins(t *testing.T) {
 
 func TestAmbiguousPinsReportsOutermostList(t *testing.T) {
 	a, b := "example.com/a:1", "example.com/b:1"
-	pins := []probePin{{want: parseRenderedRef(a)}, {want: parseRenderedRef(b)}}
+	pinned := sets.New(parseRenderedRef(a).normalized, parseRenderedRef(b).normalized)
 	sites := map[string]string{"d:outer[0].inner[0].image": a, "d:outer[0].inner[1].image": b}
 	lists := map[string][]string{
 		"d:outer[0].inner[0].image": {"d:outer", "d:outer[0].inner"},
 		"d:outer[0].inner[1].image": {"d:outer", "d:outer[0].inner"},
 	}
 	var got []string
-	ambiguousPins(pins, sites, lists, func(format string, args ...any) {
+	ambiguousPins(pinned, sites, lists, func(format string, args ...any) {
 		got = append(got, fmt.Sprintf(format, args...))
 	})
 	if len(got) != 1 || !strings.Contains(got[0], "placed by position in d:outer, so") {

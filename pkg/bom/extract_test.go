@@ -1125,7 +1125,6 @@ func TestContainerValueImagesScansEachMappingOnce(t *testing.T) {
 		containers: map[*yaml.Node]*containerFields{},
 		scanned:    map[*yaml.Node][]passedImage{},
 		elements:   map[*yaml.Node]*passedElement{},
-		names:      map[string]int{},
 	}
 	want := []passedImage{{image: "quay.io/team/worker:v1", field: "args", name: "--worker-image", index: 0}}
 	if got, err := containerValueImages(n, x); err != nil || !reflect.DeepEqual(got, want) {
@@ -3140,6 +3139,11 @@ func TestExtractImageSitesFromYAML_ListItemContext(t *testing.T) {
 				"v1 Pod p:image": "example.com/a:1",
 				`v1 List:other.items[object="v1 Pod p"].image`: "example.com/a:1",
 			},
+		},
+		{
+			name: "a document that is an alias of an earlier List walks its items as objects",
+			doc:  "--- &l\napiVersion: v1\nkind: List\nitems: [" + pod + "]\n--- *l\n",
+			want: map[string]string{"v1 Pod p:image": "example.com/a:1", "v1 Pod p#2:image": "example.com/a:1"},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

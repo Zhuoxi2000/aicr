@@ -221,7 +221,7 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 		}
 		problems = append(problems, fmt.Sprintf(format, args...))
 	}
-	ambiguousPins(pins, defaultSites, defaultLists, report)
+	ambiguousPins(pinned, defaultSites, defaultLists, report)
 	namePins := false
 	landed := make([]bool, len(pins))
 	keys := sets.List(sets.KeySet(defaultSites).Union(sets.KeySet(sites)))
@@ -288,20 +288,16 @@ func probeProblems(ctx context.Context, repoRoot string, c component, r helm.Ren
 }
 
 // ambiguousPins reports, through report, each list in which the default
-// render places two or more pinned images by position, whatever their
-// repositories. lists holds, for each site, the lists that place it by
-// position, outermost first. Each set of images is reported once, at the
-// outermost list that holds two or more of them. If such a list changes
-// order, an image can move to another element while each position still shows
-// the image it held, so the probe cannot tell whether each pin reaches its own
-// image.
-func ambiguousPins(pins []probePin, defaultSites map[string]string, lists map[string][]string,
+// render places two or more images of pinned, a set of normalized references,
+// by position, whatever their repositories. lists holds, for each site, the
+// lists that place it by position, outermost first. Each set of images is
+// reported once, at the outermost list that holds two or more of them. If
+// such a list changes order, an image can move to another element while each
+// position still shows the image it held, so the probe cannot tell whether
+// each pin reaches its own image.
+func ambiguousPins(pinned sets.Set[string], defaultSites map[string]string, lists map[string][]string,
 	report func(format string, args ...any)) {
 
-	pinned := sets.New[string]()
-	for _, p := range pins {
-		pinned.Insert(p.want.normalized)
-	}
 	inList := map[string]sets.Set[string]{}
 	var pinnedSites []string
 	for site, image := range defaultSites {
@@ -348,7 +344,7 @@ func shown(ref string, ok bool) string {
 	if !ok {
 		return "no image"
 	}
-	return fmt.Sprintf("%q", ref)
+	return strconv.Quote(ref)
 }
 
 // probeValues returns the values that write each pin's own probe digest
