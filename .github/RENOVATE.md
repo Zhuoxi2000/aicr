@@ -104,19 +104,21 @@ asserts a CRD, the bump PR must also commit the
 `TestHealthCheckCRDAssertionsAnchored` fails `make test` until it does.
 
 If the component has a `recipes/components/<name>/images.yaml`, the bump PR
-must also re-read the images its operator launches at the new version and,
-for any `rendered` list, which images the chart renders by tag and every
-values path that renders each, and update that file.
-`TestDeclaredImagesAnchored` fails `make test` until the file has an entry
-for the new version, but it checks only that the entry exists and parses,
-not that what it lists matches the new version. `make bom-docs` checks
-which images a `rendered` list names and, for each image value it extracts
-from the render, that writing every pin together sets that value only to
-its own image's digest, for each version it surveys. It does not compare
-driver descriptors, or the env, flag and `imageTag` values a `launched`
-template reads, which it resolves only against the default render. So
-re-reading the launched images, and checking that no pin changes a driver
-descriptor or a value a `launched` template reads, is a manual check.
+must also re-read the images its operator launches at the new version and
+the values paths their `pins` name, and, for any `rendered` list, which
+images the chart renders by tag and every values path that renders each,
+and update that file. `TestDeclaredImagesAnchored` fails `make test` until
+the file has an entry for the new version, but it checks only that the
+entry exists and parses, not that what it lists matches the new version.
+`make bom-docs` checks which images a `rendered` list names and, for each
+image value it extracts from the render, that writing every rendered pin
+together sets that value only to its own image's digest, for each version
+it surveys. It does not check a `launched` item's `pins`, and it does not
+compare driver descriptors, or the env, flag and `imageTag` values a
+`launched` template reads, which it resolves only against the default
+render. So re-reading the launched images and the values paths their
+`pins` name, and checking that no pin changes a driver descriptor or a
+value a `launched` template reads, is a manual check.
 
 Unlike the `.settings.yaml` manager, these annotations carry `registryUrl`
 inline:
